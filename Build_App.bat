@@ -24,8 +24,9 @@ set MAIN_JAR=image-video-viewer-%APP_VERSION%-fat.jar
 :: jpackage from JDK 21 (required)
 set JPACKAGE=C:\Program Files\Java\jdk-21.0.10\bin\jpackage.exe
 
-:: ── Locate Maven (local install by Setup_Maven.bat takes priority) ────────────
-set "MVN=%~dp0maven\bin\mvn.cmd"
+:: ── Locate Maven (bundled Maven Wrapper takes priority) ───────────────────────
+set "MVN=%~dp0mvnw.cmd"
+if not exist "%MVN%" set "MVN=%~dp0maven\bin\mvn.cmd"
 if not exist "%MVN%" set "MVN=mvn"
 
 :: ── Preflight ─────────────────────────────────────────────────────────────────
@@ -35,7 +36,7 @@ echo.
 
 call "%MVN%" -version >nul 2>&1
 if errorlevel 1 (
-    echo ERROR: Maven not found. Install from https://maven.apache.org/ or run Setup_Maven.bat.
+    echo ERROR: Maven not runnable. The bundled mvnw.cmd needs a JDK - run install.cmd first.
     pause & exit /b 1
 )
 

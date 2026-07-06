@@ -1,8 +1,12 @@
 # Maven build output
 target/
 
-# Bundled Apache Maven (reproducible via Setup_Maven.bat)
+# Bundled Apache Maven (legacy; superseded by the Maven Wrapper / mvnw)
 maven/
+
+# Portable JDK fetched by install.cmd when no JDK is present
+/jdk/
+install-log.txt
 
 # jpackage / staged app bundle output
 /Image Video Viewer/

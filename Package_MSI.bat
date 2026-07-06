@@ -31,7 +31,9 @@ set JPACKAGE=C:\Program Files\Java\jdk-21.0.10\bin\jpackage.exe
 :: Upgrade UUID — change this if you fork the project, keep it fixed for updates
 set UPGRADE_UUID=5E7F1A3B-9C2D-4E6F-8A0B-1C2D3E4F5678
 
-:: ── Auto-detect Maven (handles installs not on the double-click PATH) ─────────
+:: ── Locate Maven: bundled wrapper first, else auto-detect an install ──────────
+set "MVN=%~dp0mvnw.cmd"
+if exist "%MVN%" goto :have_mvn
 set MVN=mvn
 where mvn >nul 2>&1
 if errorlevel 1 (
@@ -51,6 +53,7 @@ if errorlevel 1 (
         for /f "delims=" %%F in ('dir /b /s "C:\Program Files\Apache\*mvn.cmd" 2^>nul') do set MVN=%%F
     )
 )
+:have_mvn
 
 :: ── Auto-detect WiX (checks PATH and known install locations) ─────────────────
 set CANDLE=candle
@@ -76,9 +79,9 @@ echo.
 
 "%MVN%" -version >nul 2>&1
 if errorlevel 1 (
-    echo ERROR: Maven not found.
-    echo        Checked PATH and common install locations.
-    echo        Install Maven from https://maven.apache.org/ or run Setup_Maven.bat.
+    echo ERROR: Maven not runnable.
+    echo        The bundled mvnw.cmd needs a JDK - run install.cmd first,
+    echo        or install Maven from https://maven.apache.org/.
     pause & exit /b 1
 )
 
