@@ -133,6 +133,12 @@ echo Portable JDK ready at: !JAVA_HOME!
 
 :have_jdk
 if defined JAVA_HOME set "PATH=!JAVA_HOME!\bin;!PATH!"
+rem Record the JDK so Run.bat finds the SAME one in a fresh shell. This
+rem matters most for the winget case: its JDK is not on this session's
+rem PATH, and setx only takes effect in terminals opened afterward.
+if defined JAVA_HOME >"%~dp0.jdk_home" echo !JAVA_HOME!
+if defined JAVA_HOME setx JAVA_HOME "!JAVA_HOME!" >nul 2>&1
+if defined JAVA_HOME >> "!LOG!" echo [step] recorded JAVA_HOME = !JAVA_HOME!
 echo.
 echo === Building the app (first run downloads Maven + dependencies) ===
 >> "!LOG!" echo [step] mvnw -B package

@@ -8,6 +8,9 @@ maven/
 /jdk/
 install-log.txt
 
+# JDK path recorded by install.cmd for Run.bat (machine-specific)
+.jdk_home
+
 # jpackage / staged app bundle output
 /Image Video Viewer/
 

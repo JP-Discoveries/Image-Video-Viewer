@@ -15,9 +15,16 @@ cd /d "%~dp0"
 
 set "LOG=%~dp0run_log.txt"
 
-rem --- Resolve a JDK: existing JAVA_HOME, then project-local jdk\, then PATH. ---
+rem --- Resolve a JDK. Order: JAVA_HOME, project jdk\, the path install.cmd
+rem     recorded (.jdk_home), a winget/Adoptium or Microsoft JDK 21, then PATH.
+rem     The .jdk_home + Adoptium scan matter because winget's JDK is not on a
+rem     fresh shell's PATH and does not create a project-local jdk\. ---
 if defined JAVA_HOME if not exist "%JAVA_HOME%\bin\java.exe" set "JAVA_HOME="
 if not defined JAVA_HOME if exist "%~dp0jdk\bin\java.exe" set "JAVA_HOME=%~dp0jdk"
+if not defined JAVA_HOME if exist "%~dp0.jdk_home" set /p JAVA_HOME=<"%~dp0.jdk_home"
+if defined JAVA_HOME if not exist "%JAVA_HOME%\bin\java.exe" set "JAVA_HOME="
+if not defined JAVA_HOME for /d %%D in ("%ProgramFiles%\Eclipse Adoptium\jdk-21*") do if exist "%%D\bin\java.exe" set "JAVA_HOME=%%D"
+if not defined JAVA_HOME for /d %%D in ("%ProgramFiles%\Microsoft\jdk-21*") do if exist "%%D\bin\java.exe" set "JAVA_HOME=%%D"
 if defined JAVA_HOME set "PATH=%JAVA_HOME%\bin;%PATH%"
 
 where java >nul 2>&1
