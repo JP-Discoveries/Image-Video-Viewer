@@ -19,4 +19,4 @@ jobs:
           java-version: '21'
           cache: maven
       - name: Build (fat JAR)
-        run: mvn -B package
+        run: ./mvnw -B package

@@ -1,0 +1,7 @@
+# Windows batch scripts MUST be checked out with CRLF - cmd.exe misparses
+# LF-only .bat/.cmd files (labels, goto, and () blocks break silently).
+*.bat text eol=crlf
+*.cmd text eol=crlf
+
+# The Maven Wrapper POSIX shell launcher must stay LF.
+mvnw   text eol=lf

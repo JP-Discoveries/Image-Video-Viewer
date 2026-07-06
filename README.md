@@ -4,39 +4,45 @@ A fast image and video viewer for Windows, built with JavaFX — VLC-powered pla
 
 <p align="center"><img src="docs/screenshot.png" width="850" alt="Image & Video Viewer"></p>
 
-## Download
+## ▶ Just want to use it?
 
-**[⬇ Download the latest release](https://github.com/JP-Discoveries/Image-Video-Viewer/releases/latest)** (Windows 64-bit)
+**[⬇ Download the latest release](https://github.com/JP-Discoveries/Image-Video-Viewer/releases/latest)** (Windows 64-bit) — no installation, no Java, no Python.
 
-Grab the `win-x64` zip, extract it anywhere, and run **`Image Video Viewer.exe`** —
-no installation, and no separate Java or Python needed. The portable build bundles
-the JRE + JavaFX, VLC, ffmpeg, ImageMagick (RAW/HEIC), and a self-contained Python
-runtime for Whisper caption generation and Argos subtitle translation.
+Extract the `win-x64` zip anywhere and run **`Image Video Viewer.exe`**. The portable build
+bundles everything: the JRE + JavaFX, VLC, ffmpeg, ImageMagick (RAW/HEIC), and a self-contained
+Python runtime for Whisper caption generation and Argos subtitle translation.
 
-To build from source instead, see [Building a Distribution](#building-a-distribution).
-
-## Requirements
-
-| Tool | Version |
-|------|---------|
-| JDK  | 17 or later (21 recommended) — [Adoptium](https://adoptium.net/) |
-| Maven | 3.9+ — [maven.apache.org](https://maven.apache.org/download.cgi) |
-| VLC  | 3.x 64-bit — [videolan.org](https://www.videolan.org/) (for broad video format support) |
-
-JavaFX and all other Java dependencies are downloaded automatically from Maven Central on first run.
+**This is the recommended way to run the app.** Everything below is for **developers who want to
+build from source**.
 
 ---
 
-## Quick Start
+## 🛠 Building / running from source
 
-```bat
-Run.bat
-```
+*For developers only — if you just want to run the app, download the release above.*
 
-Or manually:
+### Quick start (Windows)
+
+1. **`install.cmd`** — run once. Installs a JDK 21 if you don't already have one, then builds the app.
+2. **`Run.bat`** — launches the app.
+
+No separate Maven install is needed: the project ships the **Maven Wrapper** (`mvnw` / `mvnw.cmd`),
+which downloads the correct Maven version automatically on first build.
+
+### Requirements
+
+| Tool | Version | Notes |
+|------|---------|-------|
+| JDK  | 17 or later (21 recommended) — [Adoptium](https://adoptium.net/) | `install.cmd` can install this for you |
+| VLC  | 3.x 64-bit — [videolan.org](https://www.videolan.org/) | Optional — broadens video format support |
+
+JavaFX, Maven, and all other Java dependencies download automatically on first build.
+
+### Manual build / run
 
 ```bash
-mvn javafx:run
+./mvnw javafx:run     # run the app from source
+./mvnw package        # build the fat JAR
 ```
 
 ---
@@ -200,7 +206,7 @@ All optional — the viewer works without them (with reduced format support).
 
 ```bash
 # Fat JAR (still requires JRE with JavaFX on module-path)
-mvn package
+./mvnw package
 # Output: target/image-video-viewer-1.0.0-fat.jar
 ```
 
@@ -211,7 +217,7 @@ fully self-contained Python runtime (faster-whisper + Argos Translate + a
 pre-downloaded Whisper model). Run these from the project root on Windows:
 
 ```powershell
-mvn package                  # build the fat JAR + stage JavaFX modules
+./mvnw package               # build the fat JAR + stage JavaFX modules
 ./stage_and_package.ps1      # bundle VLC/ffmpeg/ImageMagick, run jpackage
 ./build_portable_python.ps1  # add the embeddable Python + Whisper/Argos + model
 ./repackage_only.ps1         # re-run jpackage to fold Python into the app-image
