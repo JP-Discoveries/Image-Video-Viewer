@@ -1,4 +1,5 @@
-$base = $PSScriptRoot
+# Scripts live in packaging\; operate on the project root one level up.
+$base = Split-Path $PSScriptRoot -Parent
 
 # Update the fat JAR in the staging folder
 Copy-Item "$base\target\image-video-viewer-1.0.0-fat.jar" "$base\target\app\image-video-viewer-1.0.0-fat.jar" -Force

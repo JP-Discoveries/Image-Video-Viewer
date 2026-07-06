@@ -11,7 +11,7 @@
 
 $ErrorActionPreference = 'Stop'
 
-$base       = $PSScriptRoot
+$base       = Split-Path $PSScriptRoot -Parent
 $pyVersion  = '3.12.10'
 $pyTag      = 'python312'
 $envDir     = Join-Path $base 'target\app\python_env'
