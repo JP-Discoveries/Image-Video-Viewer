@@ -1,4 +1,5 @@
-$base = $PSScriptRoot
+# Scripts live in packaging\; operate on the project root one level up.
+$base = Split-Path $PSScriptRoot -Parent
 
 # Stage app folder
 New-Item -ItemType Directory -Force "$base\target\app" | Out-Null

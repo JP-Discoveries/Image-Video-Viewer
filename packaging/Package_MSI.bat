@@ -16,7 +16,8 @@
 ::  Output:  target\installer\Image-Video-Viewer-1.0.0.msi
 :: ─────────────────────────────────────────────────────────────────────────────
 
-cd /d "%~dp0"
+:: Scripts live in packaging\ but operate on the project root (pom.xml, target\).
+cd /d "%~dp0.."
 
 :: ── Configuration ─────────────────────────────────────────────────────────────
 set APP_NAME=Image Video Viewer
@@ -32,7 +33,7 @@ set JPACKAGE=C:\Program Files\Java\jdk-21.0.10\bin\jpackage.exe
 set UPGRADE_UUID=5E7F1A3B-9C2D-4E6F-8A0B-1C2D3E4F5678
 
 :: ── Locate Maven: bundled wrapper first, else auto-detect an install ──────────
-set "MVN=%~dp0mvnw.cmd"
+set "MVN=%~dp0..\mvnw.cmd"
 if exist "%MVN%" goto :have_mvn
 set MVN=mvn
 where mvn >nul 2>&1
@@ -44,7 +45,7 @@ if errorlevel 1 (
         "C:\Program Files\Apache Maven\bin\mvn.cmd"
         "C:\tools\maven\bin\mvn.cmd"
         "%USERPROFILE%\scoop\apps\maven\current\bin\mvn.cmd"
-        "%~dp0maven\bin\mvn.cmd"
+        "%~dp0..\maven\bin\mvn.cmd"
     ) do (
         if exist %%D set MVN=%%~D
     )

@@ -214,15 +214,19 @@ All optional — the viewer works without them (with reduced format support).
 
 The portable build bundles a JRE, JavaFX, VLC, ffmpeg, ImageMagick, and a
 fully self-contained Python runtime (faster-whisper + Argos Translate + a
-pre-downloaded Whisper model). Run these from the project root on Windows:
+pre-downloaded Whisper model). The release/packaging scripts live in
+[`packaging/`](packaging/). Run these from the project root on Windows:
 
 ```powershell
-./mvnw package               # build the fat JAR + stage JavaFX modules
-./stage_and_package.ps1      # bundle VLC/ffmpeg/ImageMagick, run jpackage
-./build_portable_python.ps1  # add the embeddable Python + Whisper/Argos + model
-./repackage_only.ps1         # re-run jpackage to fold Python into the app-image
+./mvnw package                          # build the fat JAR + stage JavaFX modules
+./packaging/stage_and_package.ps1       # bundle VLC/ffmpeg/ImageMagick, run jpackage
+./packaging/build_portable_python.ps1   # add the embeddable Python + Whisper/Argos + model
+./packaging/repackage_only.ps1          # re-run jpackage to fold Python into the app-image
 # Output: target/Image Video Viewer/  (run "Image Video Viewer.exe")
 ```
+
+There are also `packaging/Build_App.bat` (one-shot portable app-image) and
+`packaging/Package_MSI.bat` + `packaging/Setup_WiX.bat` (Windows `.msi` installer).
 
 `build_portable_python.ps1` uses the python.org **embeddable** distribution, so
 the bundled Python is relocatable and works on machines with no Python installed.

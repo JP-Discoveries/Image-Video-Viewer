@@ -12,7 +12,8 @@
 ::          (copy this folder anywhere — no installer needed)
 :: ─────────────────────────────────────────────────────────────────────────────
 
-cd /d "%~dp0"
+:: Scripts live in packaging\ but operate on the project root (pom.xml, target\).
+cd /d "%~dp0.."
 
 :: ── Configuration ─────────────────────────────────────────────────────────────
 set APP_NAME=Image Video Viewer
@@ -25,8 +26,8 @@ set MAIN_JAR=image-video-viewer-%APP_VERSION%-fat.jar
 set JPACKAGE=C:\Program Files\Java\jdk-21.0.10\bin\jpackage.exe
 
 :: ── Locate Maven (bundled Maven Wrapper takes priority) ───────────────────────
-set "MVN=%~dp0mvnw.cmd"
-if not exist "%MVN%" set "MVN=%~dp0maven\bin\mvn.cmd"
+set "MVN=%~dp0..\mvnw.cmd"
+if not exist "%MVN%" set "MVN=%~dp0..\maven\bin\mvn.cmd"
 if not exist "%MVN%" set "MVN=mvn"
 
 :: ── Preflight ─────────────────────────────────────────────────────────────────
