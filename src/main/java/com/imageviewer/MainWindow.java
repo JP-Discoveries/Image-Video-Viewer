@@ -171,13 +171,14 @@ public class MainWindow {
     private VBox      dropOverlay;
 
     // ── File system watcher ───────────────────────────────────────────────────
-    private WatchService               watchService;
-    private List<Path>                 watchedFolders = new ArrayList<>();
-    private final ScheduledExecutorService watchExecutor =
-            Executors.newSingleThreadScheduledExecutor(r -> {
-                Thread t = new Thread(r, "fs-watcher"); t.setDaemon(true); return t;
-            });
-    private ScheduledFuture<?>         watchRescanFuture;
+    /** Watches the opened folders; null when nothing (or only loose files) is open. */
+    private FolderWatcher folderWatcher;
+    /** True while the first scan of newly opened folders is still running. */
+    private boolean       folderLoading  = false;
+    /** A folder change arrived while the list could not be replaced; see {@link #isListInUse()}. */
+    private boolean       refreshPending = false;
+    /** Identifies the latest open request, so a slower earlier scan cannot replace its result. */
+    private int           loadId         = 0;
 
     // ── Constructor ───────────────────────────────────────────────────────────
     /** Command-line arguments passed at launch (e.g. a path from "Open with"). */
@@ -257,8 +258,9 @@ public class MainWindow {
         thumbPanel.setOnMoveTo(this::moveFileTo);
         thumbPanel.setOnQueueToggle(this::addToSlideshowQueue);
         thumbPanel.setOnQueueRange(range -> {
+            Set<Integer> queued = new HashSet<>(slideshowQueue);
             for (int idx : range) {
-                if (!slideshowQueue.contains(idx)) slideshowQueue.add(idx);
+                if (queued.add(idx)) slideshowQueue.add(idx);
             }
             rebuildQueuePositions();
             setStatus(String.format("Added range to queue — %d file%s queued  (Shift+click to add ranges)",
@@ -404,6 +406,9 @@ public class MainWindow {
         });
         wireKeyboard();
         wireDragDrop();
+        // Catch up on folder changes once the dialog or menu that was in the way has closed
+        Window.getWindows().addListener((javafx.collections.ListChangeListener<Window>) c ->
+                Platform.runLater(this::resumePendingRefresh));
         wireWindowClose();
         wireWindowDrag();
         // Any mouse movement over the content area re-shows the sync controls bar
@@ -2036,7 +2041,6 @@ public class MainWindow {
             saveConfig();
             thumbPanel.shutdown();
             stopWatcher();
-            watchExecutor.shutdownNow();
             TranslationService.stopGlobal();
             MediaPane.releaseVlcFactory();
         });
@@ -2073,8 +2077,9 @@ public class MainWindow {
                     if (ref[0] != null) ref[0].refreshQueueBadges(queuePositions);
                 },
                 range -> {
+                    Set<Integer> queued = new HashSet<>(slideshowQueue);
                     for (int idx : range)
-                        if (!slideshowQueue.contains(idx)) slideshowQueue.add(idx);
+                        if (queued.add(idx)) slideshowQueue.add(idx);
                     rebuildQueuePositions();
                     if (ref[0] != null) ref[0].refreshQueueBadges(queuePositions);
                 },
@@ -2124,25 +2129,27 @@ public class MainWindow {
         config.lastFolder = folder.toString();
         config.addRecentFolder(folder.toString());
         setStatus("Scanning " + folder + " …");
+        int id = beginFolderLoad(List.of(folder));
 
         Thread t = new Thread(() -> {
-            List<MediaFile> found = scanFolders(List.of(folder));
+            List<MediaFile> found = collectFiles(List.of(folder), List.of());
             applyStarredState(found);
             Platform.runLater(() -> {
+                if (id != loadId) return;   // something else was opened meanwhile
                 files.clear();
                 files.addAll(found);
+                if (found.stream().anyMatch(MediaFile::isVideo)) MediaPane.warmUpVlc();
                 slideshowQueue.clear();
                 rebuildQueuePositions();
                 thumbPanel.setFiles(List.copyOf(files));
                 resetSidebarToPreset();
                 if (!files.isEmpty()) navigateTo(0);
                 else setStatus("No supported files found in " + folder);
+                endFolderLoad();
             });
         }, "folder-scanner");
         t.setDaemon(true);
         t.start();
-
-        startWatcher(List.of(folder));
     }
 
     private void loadPaths(List<Path> paths) {
@@ -2172,27 +2179,22 @@ public class MainWindow {
 
         // At least one folder dropped — scan folders and add any individual files too.
         setStatus("Loading…");
+        int id = beginFolderLoad(droppedDirs);
         Thread t = new Thread(() -> {
-            List<MediaFile> found = new ArrayList<>();
-            Set<Path> dirsToWatch = new java.util.LinkedHashSet<>();
-            for (Path dir : droppedDirs) {
-                found.addAll(scanFolders(List.of(dir)));
-                dirsToWatch.add(dir);
-            }
-            for (Path f : droppedFiles) {
-                found.add(new MediaFile(f));
-                if (f.getParent() != null) dirsToWatch.add(f.getParent());
-            }
+            List<MediaFile> found = collectFiles(droppedDirs,
+                    droppedFiles.stream().map(MediaFile::new).toList());
             applyStarredState(found);
             Platform.runLater(() -> {
+                if (id != loadId) return;   // something else was opened meanwhile
                 files.clear();
                 files.addAll(found);
+                if (found.stream().anyMatch(MediaFile::isVideo)) MediaPane.warmUpVlc();
                 slideshowQueue.clear();
                 rebuildQueuePositions();
                 thumbPanel.setFiles(List.copyOf(files));
                 resetSidebarToPreset();
                 if (!files.isEmpty()) navigateTo(0);
-                startWatcher(new ArrayList<>(dirsToWatch));
+                endFolderLoad();
             });
         }, "drop-loader");
         t.setDaemon(true);
@@ -2215,23 +2217,63 @@ public class MainWindow {
 
     private static final Set<String> IGNORED_DIRS = Set.of("thumbnails", "subtitles", ".cache");
 
-    private List<MediaFile> scanFolders(List<Path> dirs) {
-        List<MediaFile> result = new ArrayList<>();
+    /**
+     * Scan {@code dirs}, each naturally sorted, followed by the entries of {@code known} that lie
+     * outside them (files opened individually) and still exist. Entries of {@code known} in places
+     * that could not be read this time are kept rather than treated as deleted.
+     */
+    private static List<MediaFile> collectFiles(List<Path> dirs, List<MediaFile> known) {
+        Map<Path, MediaFile> result = new LinkedHashMap<>();
         for (Path dir : dirs) {
-            try {
-                Files.walkFileTree(dir, new SimpleFileVisitor<>() {
-                    @Override public FileVisitResult preVisitDirectory(Path d, BasicFileAttributes a) {
-                        return IGNORED_DIRS.contains(d.getFileName().toString().toLowerCase())
-                                ? FileVisitResult.SKIP_SUBTREE : FileVisitResult.CONTINUE;
-                    }
-                    @Override public FileVisitResult visitFile(Path f, BasicFileAttributes a) {
-                        if (MediaFile.isSupported(f)) result.add(new MediaFile(f));
-                        return FileVisitResult.CONTINUE;
-                    }
-                });
-            } catch (IOException e) { System.err.println("[scan] " + e.getMessage()); }
+            List<Path>      unreadable = new ArrayList<>();
+            List<MediaFile> found      = scanFolder(dir, unreadable);
+            if (!unreadable.isEmpty()) {
+                Set<Path> seen = new HashSet<>();
+                for (MediaFile f : found) seen.add(f.getPath());
+                for (MediaFile f : known)
+                    if (unreadable.stream().anyMatch(f.getPath()::startsWith) && seen.add(f.getPath()))
+                        found.add(f);
+            }
+            found.sort(NATURAL_ORDER);
+            for (MediaFile f : found) result.putIfAbsent(f.getPath(), f);
         }
-        result.sort(NATURAL_ORDER);
+        for (MediaFile f : known)
+            if (dirs.stream().noneMatch(f.getPath()::startsWith) && !Files.notExists(f.getPath()))
+                result.putIfAbsent(f.getPath(), f);
+        return new ArrayList<>(result.values());
+    }
+
+    private static List<MediaFile> scanFolder(Path dir, List<Path> unreadable) {
+        List<MediaFile> result = new ArrayList<>();
+        try {
+            Files.walkFileTree(dir, new SimpleFileVisitor<>() {
+                @Override public FileVisitResult preVisitDirectory(Path d, BasicFileAttributes a) {
+                    Path name = d.getFileName();   // null for a drive root such as D:\
+                    return name != null && IGNORED_DIRS.contains(name.toString().toLowerCase())
+                            ? FileVisitResult.SKIP_SUBTREE : FileVisitResult.CONTINUE;
+                }
+                @Override public FileVisitResult visitFile(Path f, BasicFileAttributes a) {
+                    if (MediaFile.isSupported(f))
+                        result.add(new MediaFile(f, a.size(), a.lastModifiedTime().toMillis()));
+                    return FileVisitResult.CONTINUE;
+                }
+                /** Skip unreadable entries instead of abandoning the rest of the scan. */
+                @Override public FileVisitResult visitFileFailed(Path f, IOException e) {
+                    return skip(f, e);
+                }
+                @Override public FileVisitResult postVisitDirectory(Path d, IOException e) {
+                    return e == null ? FileVisitResult.CONTINUE : skip(d, e);
+                }
+                private FileVisitResult skip(Path p, IOException e) {
+                    System.err.println("[scan] skipped " + p + ": " + e);
+                    if (!(e instanceof NoSuchFileException)) unreadable.add(p);
+                    return FileVisitResult.CONTINUE;
+                }
+            });
+        } catch (IOException e) {
+            System.err.println("[scan] " + e);
+            unreadable.add(dir);
+        }
         return result;
     }
 
@@ -2255,11 +2297,9 @@ public class MainWindow {
         refreshIdxLabel();
         setStatus(cur.getFilename());
 
-        // Prefetch next image
-        int nextIdx = (idx + 1) % files.size();
-        if (!files.isEmpty() && files.get(nextIdx).isImage()) {
-            mediaPane.prefetchImage(files.get(nextIdx).getPath());
-        }
+        // Prefetch the next image (the previous one is usually still cached)
+        MediaFile next = files.get((idx + 1) % files.size());
+        if (next.getType() == MediaFile.Type.IMAGE) mediaPane.prefetchImage(next.getPath());
 
         // Reset slideshow progress bar on manual navigation
         if (slideshowRunning) resetSlideshowProgress();
@@ -2433,70 +2473,207 @@ public class MainWindow {
 
     // ── File system watcher ───────────────────────────────────────────────────
 
-    private void startWatcher(List<Path> folders) {
+    /** Start watching {@code folders} ahead of scanning them. Finish with {@link #endFolderLoad()}. */
+    private int beginFolderLoad(List<Path> folders) {
         stopWatcher();
-        if (folders.isEmpty()) return;
-        watchedFolders = new ArrayList<>(folders);
+        folderLoading = true;
         try {
-            watchService = FileSystems.getDefault().newWatchService();
-            for (Path folder : folders) {
-                folder.register(watchService,
-                        StandardWatchEventKinds.ENTRY_CREATE,
-                        StandardWatchEventKinds.ENTRY_DELETE,
-                        StandardWatchEventKinds.ENTRY_MODIFY);
+            FolderWatcher[] ref = {null};
+            ref[0] = new FolderWatcher(folders, IGNORED_DIRS,
+                    () -> Platform.runLater(() -> refreshFolders(ref[0])));
+            folderWatcher = ref[0];
+        } catch (IOException | RuntimeException e) {
+            System.err.println("[watcher] " + e);   // still usable, just without auto-refresh
+        }
+        return loadId;
+    }
+
+    private void endFolderLoad() {
+        folderLoading = false;
+        if (folderWatcher != null) folderWatcher.setListedFiles(files);
+        resumePendingRefresh();
+    }
+
+    private void stopWatcher() {
+        loadId++;
+        folderLoading  = false;
+        refreshPending = false;
+        if (folderWatcher != null) { folderWatcher.close(); folderWatcher = null; }
+    }
+
+    /**
+     * True while something on screen refers to files by their position in the list (a dialog, the
+     * thumbnail browser, a context menu), so replacing the list could redirect an action to the
+     * wrong file.
+     */
+    private boolean isListInUse() {
+        if (folderLoading) return true;
+        for (Window w : Window.getWindows()) {
+            if (!w.isShowing()) continue;
+            if (w instanceof ContextMenu) return true;
+            if (w instanceof Stage s && s != stage && s.getModality() != Modality.NONE) return true;
+        }
+        return false;
+    }
+
+    private void resumePendingRefresh() {
+        if (!refreshPending || folderWatcher == null || isListInUse()) return;
+        refreshPending = false;
+        folderWatcher.requestCheck();
+    }
+
+    /** Something changed on disk: rescan in the background, then merge the result into the list. */
+    private void refreshFolders(FolderWatcher watcher) {
+        if (watcher != folderWatcher) return;
+        if (isListInUse()) { refreshPending = true; return; }
+        List<MediaFile> before = List.copyOf(files);
+        watcher.runScan(() -> {
+            List<MediaFile> found = collectFiles(watcher.roots(), before);
+            // An unplugged drive or lost network share is not the same as deleted files.
+            if (!watcher.roots().stream().allMatch(Files::isDirectory)) return;
+            Platform.runLater(() -> applyRefresh(watcher, before, found));
+        });
+    }
+
+    private void applyRefresh(FolderWatcher watcher, List<MediaFile> before, List<MediaFile> found) {
+        if (watcher != folderWatcher) return;
+        if (isListInUse()) { refreshPending = true; return; }
+        // The app itself deleted, renamed or moved something during the scan: scan again.
+        if (!files.equals(before)) { watcher.requestCheck(); return; }
+
+        // Keep the existing entry (thumbnail, star) of every file that is unchanged.
+        Map<Path, MediaFile> known = new HashMap<>();
+        for (MediaFile f : before) known.put(f.getPath(), f);
+        List<MediaFile>    merged = new ArrayList<>(found.size());
+        Map<Path, Integer> newPos = new HashMap<>();
+        int added = 0, changed = 0;
+        for (MediaFile f : found) {
+            MediaFile old  = known.get(f.getPath());
+            boolean   same = old != null && old.getFilename().equals(f.getFilename())
+                    && old.getFileSize() == f.getFileSize()
+                    && old.getLastModified() == f.getLastModified();
+            if (!same) {
+                f.setStarred(config.isStarred(f.getPath()));
+                if (old == null) added++; else changed++;
             }
-            watchExecutor.submit(() -> {
-                try {
-                    while (!Thread.currentThread().isInterrupted()) {
-                        WatchKey key = watchService.take();
-                        key.pollEvents(); // drain events
-                        key.reset();
-                        scheduleRescan();
-                    }
-                } catch (InterruptedException | ClosedWatchServiceException ignored) {}
-            });
-        } catch (IOException e) {
-            System.err.println("[watcher] " + e.getMessage());
+            newPos.put(f.getPath(), merged.size());
+            merged.add(same ? old : f);
         }
-    }
+        if (merged.equals(files)) return;
 
-    private synchronized void stopWatcher() {
-        if (watchRescanFuture != null) { watchRescanFuture.cancel(false); watchRescanFuture = null; }
-        if (watchService != null) {
-            try { watchService.close(); } catch (IOException ignored) {}
-            watchService = null;
+        // Old position → new position, or -1 when the file is gone.
+        int[] moved   = new int[before.size()];
+        int   removed = 0;
+        for (int i = 0; i < moved.length; i++) {
+            moved[i] = newPos.getOrDefault(before.get(i).getPath(), -1);
+            if (moved[i] < 0) removed++;
         }
-        watchedFolders.clear();
-    }
 
-    /** Debounce: wait 500 ms after the last change before rescanning all watched folders. */
-    private synchronized void scheduleRescan() {
-        if (watchRescanFuture != null && !watchRescanFuture.isDone())
-            watchRescanFuture.cancel(false);
-        List<Path> toScan = new ArrayList<>(watchedFolders);
-        watchRescanFuture = watchExecutor.schedule(() -> {
-            List<MediaFile> found = scanFolders(toScan);
-            Platform.runLater(() -> {
-                // Preserve current selection if possible
-                String currentName = (currentIdx >= 0 && currentIdx < files.size())
-                        ? files.get(currentIdx).getFilename() : null;
-                files.clear();
-                files.addAll(found);
-                thumbPanel.setFiles(List.copyOf(files));
-                // Re-select by name
-                if (currentName != null) {
-                    for (int i = 0; i < files.size(); i++) {
-                        if (files.get(i).getFilename().equals(currentName)) {
-                            final int fi = i;
-                            currentIdx = fi;
-                            thumbPanel.select(fi);
-                            break;
-                        }
+        files.clear();
+        files.addAll(merged);
+        watcher.setListedFiles(files);
+        if (added > 0 && files.stream().anyMatch(MediaFile::isVideo)) MediaPane.warmUpVlc();
+
+        slideshowQueueIdx = countSurvivors(slideshowQueue, slideshowQueueIdx + 1, moved) - 1;
+        shufflePos        = countSurvivors(shuffleOrder, shufflePos, moved);
+        remap(slideshowQueue, moved);
+        remap(shuffleOrder, moved);
+        thumbPanel.setFiles(List.copyOf(files));
+        rebuildQueuePositions();
+
+        if (files.isEmpty()) {
+            if (slideshowRunning) stopSlideshow();
+            currentIdx = -1;
+            mediaPane.clearMedia();
+            if (compareMode) toggleCompareMode();
+            refreshIdxLabel();
+        } else {
+            if (compareMode && compareIdx >= 0 && compareIdx < moved.length) {
+                int pos = moved[compareIdx];
+                if (pos >= 0) compareIdx = pos;
+                else {
+                    int near = nearestSurvivor(compareIdx, moved);
+                    loadIntoPane(files.get(near), comparePane, near);
+                }
+            }
+            if (before.isEmpty()) {
+                navigateTo(0);
+            } else if (currentIdx >= 0 && currentIdx < moved.length) {
+                int pos = moved[currentIdx];
+                if (pos >= 0) {
+                    currentIdx = pos;
+                    thumbPanel.select(pos);
+                    refreshIdxLabel();
+                } else {   // the file on screen was removed
+                    navigateTo(nearestSurvivor(currentIdx, moved));
+                    if (slideshowRunning) {
+                        if (slideshowProgressTimer != null) slideshowProgressTimer.stop();
+                        startSlideshowTimer();
                     }
                 }
-                setStatus("Folder refreshed — " + files.size() + " files");
-            });
-        }, 500, TimeUnit.MILLISECONDS);
+            }
+        }
+
+        List<String> parts = new ArrayList<>();
+        if (added   > 0) parts.add(added   + " added");
+        if (removed > 0) parts.add(removed + " removed");
+        if (changed > 0) parts.add(changed + " changed");
+        if (!parts.isEmpty())
+            setStatus("Folder updated — " + String.join(", ", parts) + "  (" + files.size() + " files)");
+    }
+
+    /** How many of the first {@code n} positions in {@code list} still have a file. */
+    private static int countSurvivors(List<Integer> list, int n, int[] moved) {
+        int count = 0;
+        for (int i = 0; i < Math.min(n, list.size()); i++)
+            if (movedTo(list.get(i), moved) >= 0) count++;
+        return count;
+    }
+
+    /** Translate old list positions to new ones, dropping files that are gone. */
+    private static void remap(List<Integer> list, int[] moved) {
+        list.replaceAll(i -> movedTo(i, moved));
+        list.removeIf(i -> i < 0);
+    }
+
+    private static int movedTo(int i, int[] moved) {
+        return i >= 0 && i < moved.length ? moved[i] : -1;
+    }
+
+    /** New position of the closest remaining file after {@code i}, else before it, else 0. */
+    private static int nearestSurvivor(int i, int[] moved) {
+        for (int j = i + 1; j < moved.length; j++) if (moved[j] >= 0) return moved[j];
+        for (int j = i - 1; j >= 0; j--)           if (moved[j] >= 0) return moved[j];
+        return 0;
+    }
+
+    /** Current position of {@code path} in the list, or -1. */
+    private int indexOfPath(Path path) {
+        for (int i = 0; i < files.size(); i++)
+            if (files.get(i).getPath().equals(path)) return i;
+        return -1;
+    }
+
+    /** Drop one file from the list and shift the queue entries behind it accordingly. */
+    private void removeFromList(int pos) {
+        files.remove(pos);
+        slideshowQueue.remove((Integer) pos);
+        slideshowQueue.replaceAll(i -> i > pos ? i - 1 : i);
+        rebuildQueuePositions();
+    }
+
+    /** The files at {@code indices}; see {@link #positionsOf}. */
+    private List<Path> pathsAt(List<Integer> indices) {
+        return indices.stream()
+                .map(i -> i >= 0 && i < files.size() ? files.get(i).getPath() : null)
+                .collect(Collectors.toCollection(ArrayList::new));
+    }
+
+    /** Where {@code paths} are in the list now; -1 for any no longer listed. */
+    private List<Integer> positionsOf(List<Path> paths) {
+        Map<Path, Integer> pos = new HashMap<>();
+        for (int i = 0; i < files.size(); i++) pos.put(files.get(i).getPath(), i);
+        return paths.stream().map(p -> p == null ? -1 : pos.getOrDefault(p, -1)).toList();
     }
 
     // ── Theme ─────────────────────────────────────────────────────────────────
@@ -3041,12 +3218,15 @@ public class MainWindow {
         // Update the MediaFile entry in the list
         MediaFile updated = new MediaFile(newPath);
         updated.setThumbnail(cur.getThumbnail()); // carry cached thumbnail across rename
-        files.set(idx, updated);
-        thumbPanel.updateFile(idx, updated);
+        int pos = indexOfPath(oldPath);           // may have shifted while the dialog was open
+        if (pos >= 0) {
+            files.set(pos, updated);
+            thumbPanel.updateFile(pos, updated);
+        }
 
         // If we renamed the currently displayed file, reload it
-        if (idx == currentIdx) {
-            loadIntoPane(updated, mediaPane, idx);
+        if (pos >= 0 && pos == currentIdx) {
+            loadIntoPane(updated, mediaPane, pos);
             setStatus("Renamed → " + newName);
         } else {
             setStatus("Renamed \"" + oldName + "\" → \"" + newName + "\"");
@@ -3058,6 +3238,7 @@ public class MainWindow {
 
     private void batchDeleteFiles(List<Integer> indices) {
         if (indices.isEmpty()) return;
+        List<Path> targets = pathsAt(indices);   // positions may shift while the dialog is open
         int n = indices.size();
 
         Stage dlg = new Stage(StageStyle.UNDECORATED);
@@ -3107,7 +3288,7 @@ public class MainWindow {
         if (!confirmed[0]) return;
 
         // Delete in reverse index order so indices stay valid as we remove
-        List<Integer> sorted = new ArrayList<>(indices);
+        List<Integer> sorted = new ArrayList<>(positionsOf(targets));
         sorted.sort(Comparator.reverseOrder());
         int deleted = 0, failed = 0;
         for (int idx : sorted) {
@@ -3146,6 +3327,7 @@ public class MainWindow {
 
     private void batchRenameFiles(List<Integer> indices) {
         if (indices.isEmpty()) return;
+        List<Path> targets = pathsAt(indices);   // positions may shift while the dialog is open
         int n = indices.size();
 
         Stage dlg = new Stage(StageStyle.UNDECORATED);
@@ -3237,8 +3419,9 @@ public class MainWindow {
         String fmt = "%0" + digits + "d";
 
         int renamed = 0, failed = 0;
+        List<Integer> positions = positionsOf(targets);
         for (int i = 0; i < n; i++) {
-            int idx = indices.get(i);
+            int idx = positions.get(i);
             if (idx < 0 || idx >= files.size()) continue;
             MediaFile cur = files.get(idx);
             String oldName = cur.getFilename();
@@ -3300,13 +3483,13 @@ public class MainWindow {
         try {
             Files.move(src, target, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
             ThumbnailPanel.deleteSidecarThumbnail(src);
-            // Remove the moved file from the current list
-            files.remove(idx);
-            slideshowQueue.remove((Integer) idx);
-            rebuildQueuePositions();
+            // Remove the moved file from the current list. Look it up again: the list may
+            // have been refreshed while the folder chooser was open.
+            int pos = indexOfPath(src);
+            if (pos >= 0) removeFromList(pos);
             thumbPanel.setFiles(List.copyOf(files));
             if (!files.isEmpty()) {
-                int next = Math.min(idx, files.size() - 1);
+                int next = Math.min(Math.max(pos, 0), files.size() - 1);
                 navigateTo(next);
             } else {
                 currentIdx = -1;
@@ -3520,7 +3703,8 @@ public class MainWindow {
                 // Replace entry in the files list
                 MediaFile newMf = new MediaFile(dest);
                 newMf.setStarred(mf.isStarred());
-                files.set(currentIdx, newMf);
+                int pos = indexOfPath(src);   // a slideshow may have moved on meanwhile
+                if (pos >= 0) files.set(pos, newMf);
                 thumbPanel.setFiles(files);
                 thumbPanel.select(currentIdx);
                 setStatus("Renamed → " + newName);
@@ -3600,8 +3784,9 @@ public class MainWindow {
         if (cur.isVideo()) { mediaPane.stopVideo(); }
 
         // Remove from master list
-        int removedIdx = currentIdx;
-        files.remove(removedIdx);
+        int removedIdx = indexOfPath(cur.getPath());   // a slideshow may have moved on meanwhile
+        if (removedIdx < 0) return;
+        removeFromList(removedIdx);
 
         if (files.isEmpty()) {
             currentIdx = -1;
@@ -3673,7 +3858,7 @@ public class MainWindow {
         config.windowMaximized = stage.isMaximized();
         if (!splitPane.getDividers().isEmpty())
             config.thumbnailPanelWidth = splitPane.getDividerPositions()[0] * splitPane.getWidth();
-        config.save();
+        config.saveNow();
     }
 
     private void restoreLastFolder() {
@@ -3747,8 +3932,8 @@ public class MainWindow {
         thumbPanel.setFiles(List.copyOf(files));
         resetSidebarToPreset();
         currentIdx = -1;
+        stopWatcher();   // only this file was asked for, so changes around it don't matter
         navigateTo(0);
-        startWatcher(filePath.getParent() != null ? List.of(filePath.getParent()) : List.of());
         config.lastFolder = filePath.getParent() != null ? filePath.getParent().toString() : null;
         config.save();
     }

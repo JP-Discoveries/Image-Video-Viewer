@@ -179,6 +179,7 @@ echo.
   --add-modules javafx.controls,javafx.graphics,javafx.media,java.desktop,java.xml,jdk.unsupported ^
   --java-options "--add-opens=java.base/java.lang=ALL-UNNAMED" ^
   --java-options "--add-opens=java.base/java.util=ALL-UNNAMED" ^
+  --java-options "-XX:-UseDynamicNumberOfGCThreads" ^
   --win-menu ^
   --win-shortcut ^
   --win-dir-chooser ^

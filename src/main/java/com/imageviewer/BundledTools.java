@@ -22,7 +22,12 @@ public final class BundledTools {
      * Uses multiple strategies because {@code getCodeSource().getLocation()}
      * can return {@code null} inside a jpackage app-image.
      */
-    static Path appDir() {
+    static Path appDir() { return AppDirHolder.DIR; }
+
+    /** Resolved once: the location cannot change while the app is running. */
+    private static final class AppDirHolder { static final Path DIR = findAppDir(); }
+
+    private static Path findAppDir() {
         List<Path> candidates = new ArrayList<>();
 
         // 1. Code source (works in dev / fat-JAR runs)
@@ -122,7 +127,7 @@ public final class BundledTools {
      * so callers should skip directly to an ImageIO/ffmpeg fallback.
      */
     public static boolean isCmykJpeg(Path path) {
-        try (java.io.InputStream is = Files.newInputStream(path)) {
+        try (java.io.InputStream is = new java.io.BufferedInputStream(Files.newInputStream(path))) {
             if (is.read() != 0xFF || is.read() != 0xD8) return false;
             byte[] buf = new byte[2];
             while (true) {

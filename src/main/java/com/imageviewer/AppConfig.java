@@ -7,10 +7,16 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * Application configuration, persisted as JSON at
@@ -86,8 +92,13 @@ public class AppConfig {
     // ── Starred files (persisted by absolute path string) ────────────────────
     public List<String> starredFiles = new ArrayList<>();
 
+    /** Hash index over {@link #starredFiles}; built on first use, dropped on every change. */
+    private volatile Set<String> starredIndex;
+
     public boolean isStarred(Path path) {
-        return starredFiles.contains(path.toAbsolutePath().toString());
+        Set<String> index = starredIndex;
+        if (index == null) starredIndex = index = new HashSet<>(starredFiles);
+        return index.contains(path.toAbsolutePath().toString());
     }
 
     public void setStarred(Path path, boolean starred) {
@@ -97,6 +108,7 @@ public class AppConfig {
         } else {
             starredFiles.remove(key);
         }
+        starredIndex = null;
     }
 
     // ── Static factory ───────────────────────────────────────────────────────
@@ -111,10 +123,41 @@ public class AppConfig {
         return new AppConfig();
     }
 
+    /** Newest unsaved snapshot; replaced (not queued) when saves arrive faster than the disk. */
+    private static final AtomicReference<byte[]> PENDING = new AtomicReference<>();
+    private static final ExecutorService WRITER = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "config-writer"); t.setDaemon(true); return t;
+    });
+
+    /** Snapshot now, write in the background so the UI never waits for the disk. */
     public void save() {
+        if (snapshot()) WRITER.execute(AppConfig::writePending);
+    }
+
+    /** Save and wait for the write to finish — use when the app is about to exit. */
+    public void saveNow() {
+        if (snapshot()) writePending();
+    }
+
+    private boolean snapshot() {
+        try {
+            PENDING.set(MAPPER.writerWithDefaultPrettyPrinter().writeValueAsBytes(this));
+            return true;
+        } catch (IOException e) {
+            System.err.println("[config] save error: " + e.getMessage());
+            return false;
+        }
+    }
+
+    /** Writes via a temp file so a crash mid-write cannot corrupt the existing config. */
+    private static synchronized void writePending() {
+        byte[] json = PENDING.getAndSet(null);
+        if (json == null) return;
+        Path tmp = CONFIG_PATH.resolveSibling(CONFIG_PATH.getFileName() + ".tmp");
         try {
             Files.createDirectories(CONFIG_PATH.getParent());
-            MAPPER.writerWithDefaultPrettyPrinter().writeValue(CONFIG_PATH.toFile(), this);
+            Files.write(tmp, json);
+            Files.move(tmp, CONFIG_PATH, StandardCopyOption.REPLACE_EXISTING);
         } catch (IOException e) {
             System.err.println("[config] save error: " + e.getMessage());
         }

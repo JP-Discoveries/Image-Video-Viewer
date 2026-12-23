@@ -174,6 +174,7 @@ if exist "target\Image Video Viewer" rmdir /s /q "target\Image Video Viewer"
   --add-modules javafx.controls,javafx.graphics,javafx.media,java.desktop,java.xml,java.logging,jdk.unsupported ^
   --java-options "--add-opens=java.base/java.lang=ALL-UNNAMED" ^
   --java-options "--add-opens=java.base/java.util=ALL-UNNAMED" ^
+  --java-options "-XX:-UseDynamicNumberOfGCThreads" ^
   --dest "target"
 
 if errorlevel 1 (

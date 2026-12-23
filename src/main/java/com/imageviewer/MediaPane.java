@@ -167,9 +167,11 @@ public class MediaPane extends StackPane {
     private ContextMenu imageContextMenu;
     // ── VLCJ video engine ────────────────────────────────────────────────────
     private static MediaPlayerFactory  vlcFactory;      // shared across all panes, init once
-    private static boolean             vlcChecked;      // true after first discovery attempt
+    private static volatile boolean    vlcChecked;      // true after first discovery attempt
     private static boolean             vlcAvailable;    // true if libvlc was found
     private        EmbeddedMediaPlayer vlcPlayer;       // one per pane, reused across videos
+    /** True from play() until stopVlc(), so stop() and position saving run once per video. */
+    private boolean vlcStarted = false;
     /** 60 fps AnimationTimer that drives CC word highlighting for VLC playback.
      *  Polling at frame rate instead of relying on VLC's timeChanged (~100 ms)
      *  ensures small/fast words are never skipped. */
@@ -178,7 +180,8 @@ public class MediaPane extends StackPane {
     private javafx.scene.media.MediaPlayer fxMediaPlayer;
     private javafx.scene.media.MediaView   fxMediaView;
     private boolean                        usingFxMedia = false;
-    private volatile WritableImage     videoImage;      // resized per-video in buffer callback
+    private volatile WritableImage     videoImage;      // image of the current videoSurface
+    private volatile VideoSurface      videoSurface;    // resized per-video in buffer callback
     /** Set to true before each play() call when !autoPlay; cleared by the first render callback
      *  so the pause fires only after the first decoded frame is actually in videoImage. */
     private volatile boolean           pauseOnFirstFrame = false;
@@ -268,7 +271,7 @@ public class MediaPane extends StackPane {
     private boolean                   ccVisible        = false;
     private boolean                   karaokeEnabled   = false;
     private Path                      currentVideoPath = null;
-    private Path                      currentImagePath = null;
+    private volatile Path             currentImagePath = null;
     private boolean                   ccGenerating = false;
     /** Incremented each time a new video loads; used to discard stale Whisper callbacks. */
     private volatile long             ccGenToken   = 0;
@@ -284,7 +287,12 @@ public class MediaPane extends StackPane {
     private TransitionMode transitionMode = TransitionMode.NONE;
 
     // ── Prefetch cache ───────────────────────────────────────────────────────
-    private final Map<String, Image> prefetchCache = new ConcurrentHashMap<>();
+    /** Recently shown + prefetched full-size images, least-recently-used first. FX thread only. */
+    private final LinkedHashMap<String, Image> imageCache = new LinkedHashMap<>(16, 0.75f, true);
+    private static final long IMAGE_CACHE_BYTES =
+            Math.min(400L << 20, Runtime.getRuntime().maxMemory() / 8);
+    /** The image showImage() is waiting for; results of any other load are ignored. */
+    private Image pendingImage;
 
     // ── Toast state ──────────────────────────────────────────────────────────
     private final Label    toastLabel = new Label();
@@ -576,10 +584,15 @@ public class MediaPane extends StackPane {
         videoPane.setVisible(false);
 
         String name = path.getFileName().toString().toLowerCase();
-        if (name.endsWith(".webp") && isAnimatedWebP(path)) {
+        if (name.endsWith(".webp")) {
             imgScroll.setOpacity(1.0);
             imgScroll.setVisible(true);
             Thread webpLoader = new Thread(() -> {
+                // Static WebP is not natively supported by JavaFX — use the fallback decoders.
+                if (!isAnimatedWebP(path)) {
+                    Platform.runLater(() -> fallbackLoadImageIO(path));
+                    return;
+                }
                 List<Image> frames = new ArrayList<>();
                 List<Integer> delays = new ArrayList<>();
                 loadWebPFrames(path, frames, delays);
@@ -599,10 +612,10 @@ public class MediaPane extends StackPane {
             webpLoader.start();
             return;
         }
-        // Static WebP and ICO are not natively supported by JavaFX —
+        // ICO is not natively supported by JavaFX —
         // skip straight to the ImageIO / ImageMagick fallback instead of
         // waiting for JavaFX to load and fail asynchronously.
-        if (name.endsWith(".webp") || name.endsWith(".ico")) {
+        if (name.endsWith(".ico")) {
             imgScroll.setOpacity(1.0);
             imgScroll.setVisible(true);
             fallbackLoadImageIO(path);
@@ -610,7 +623,7 @@ public class MediaPane extends StackPane {
         }
         // CMYK JPEGs load without isError()=true in JavaFX but render as blank/black —
         // detect them upfront and route to the ImageIO/ImageMagick fallback.
-        if ((name.endsWith(".jpg") || name.endsWith(".jpeg")) && isCmykJpeg(path)) {
+        if ((name.endsWith(".jpg") || name.endsWith(".jpeg")) && BundledTools.isCmykJpeg(path)) {
             imgScroll.setOpacity(1.0);
             imgScroll.setVisible(true);
             fallbackLoadImageIO(path);
@@ -623,7 +636,7 @@ public class MediaPane extends StackPane {
             Thread gifLoader = new Thread(() -> {
                 List<Image> frames = new ArrayList<>();
                 List<Integer> delays = new ArrayList<>();
-                loadGifFrames(path, frames, delays);
+                loadGifFrames(path, frames, delays, () -> !path.equals(currentImagePath));
                 Platform.runLater(() -> {
                     if (!path.equals(currentImagePath)) return; // navigated away
                     if (frames.isEmpty()) {
@@ -667,10 +680,8 @@ public class MediaPane extends StackPane {
             return;
         }
 
-        String uri = path.toUri().toString();
-        // Use prefetch cache if available, fall back to background load
-        Image cached = prefetchCache.remove(uri);
-        final Image img = (cached != null) ? cached : new Image(uri, true);
+        final Image img = cachedImage(path);
+        pendingImage = img;
 
         if (transitionMode == TransitionMode.NONE || !imgScroll.isVisible()) {
             imgScroll.setOpacity(1.0);
@@ -827,11 +838,19 @@ public class MediaPane extends StackPane {
 
     // ── Animated GIF engine ───────────────────────────────────────────────────
 
+    /** Copies packed ARGB pixels into a new JavaFX image. */
+    private static Image argbImage(int[] argb, int w, int h) {
+        WritableImage img = new WritableImage(w, h);
+        img.getPixelWriter().setPixels(0, 0, w, h, PixelFormat.getIntArgbInstance(), argb, 0, w);
+        return img;
+    }
+
     /**
      * Decode all frames and per-frame delays from a GIF using javax.imageio.
      * Must be called on a background thread (may be slow for large GIFs).
      */
-    private static void loadGifFrames(Path path, List<Image> frames, List<Integer> delays) {
+    private static void loadGifFrames(Path path, List<Image> frames, List<Integer> delays,
+                                      java.util.function.BooleanSupplier cancelled) {
         try {
             javax.imageio.stream.ImageInputStream iis =
                     javax.imageio.ImageIO.createImageInputStream(path.toFile());
@@ -876,7 +895,7 @@ public class MediaPane extends StackPane {
             // Snapshot before applying current frame (needed for restoreToPrevious)
             java.awt.image.BufferedImage prevCanvas = null;
 
-            for (int i = 0; i < numFrames; i++) {
+            for (int i = 0; i < numFrames && !cancelled.getAsBoolean(); i++) {
                 javax.imageio.IIOImage iioImg = reader.readAll(i, null);
                 java.awt.image.BufferedImage frameImg =
                         (java.awt.image.BufferedImage) iioImg.getRenderedImage();
@@ -940,9 +959,8 @@ public class MediaPane extends StackPane {
                 g.dispose();
 
                 // ── Snapshot the composed canvas as a JavaFX Image ────────────
-                java.io.ByteArrayOutputStream baos = new java.io.ByteArrayOutputStream();
-                javax.imageio.ImageIO.write(canvas, "png", baos);
-                frames.add(new Image(new java.io.ByteArrayInputStream(baos.toByteArray())));
+                frames.add(argbImage(((java.awt.image.DataBufferInt)
+                        canvas.getRaster().getDataBuffer()).getData(), canvasW, canvasH));
                 delays.add(delayMs);
 
                 // ── Apply disposal for NEXT iteration ────────────────────────
@@ -1053,22 +1071,15 @@ public class MediaPane extends StackPane {
                     byte[] rgbBytes = new byte[srcH * stride];
                     dst.data(0).get(rgbBytes);
 
-                    java.awt.image.BufferedImage bi =
-                            new java.awt.image.BufferedImage(srcW, srcH,
-                                    java.awt.image.BufferedImage.TYPE_INT_RGB);
                     int[] pixels = new int[srcW * srcH];
                     for (int row = 0; row < srcH; row++)
                         for (int col = 0; col < srcW; col++) {
                             int b = row * stride + col * 3;
-                            pixels[row * srcW + col] = ((rgbBytes[b]   & 0xFF) << 16)
+                            pixels[row * srcW + col] = 0xFF000000 | ((rgbBytes[b]   & 0xFF) << 16)
                                                       | ((rgbBytes[b+1] & 0xFF) << 8)
                                                       |  (rgbBytes[b+2] & 0xFF);
                         }
-                    bi.getRaster().setDataElements(0, 0, srcW, srcH, pixels);
-
-                    java.io.ByteArrayOutputStream baos = new java.io.ByteArrayOutputStream();
-                    javax.imageio.ImageIO.write(bi, "png", baos);
-                    frames.add(new Image(new java.io.ByteArrayInputStream(baos.toByteArray())));
+                    frames.add(argbImage(pixels, srcW, srcH));
 
                     // Per-frame delay from PTS difference
                     long pts = frame.pts();
@@ -1130,6 +1141,7 @@ public class MediaPane extends StackPane {
                 e -> { if (videoLoading) loadingSpinner.setVisible(true); }));
         spinnerDelayTimer.play();
         currentVideoPath = path;
+        currentImagePath = null;   // image loads still in flight must not cover the video
         subtitles.clear();
         ccGenerating = false;   // detach any in-flight Whisper job for the previous video
         ccGenToken++;           // invalidate stale Whisper callbacks
@@ -1145,8 +1157,6 @@ public class MediaPane extends StackPane {
         }
         if (vlcPlayer == null) createVlcPlayer();
 
-        vlcPlayer.audio().setVolume(muted ? 0 : (int)(volumeSlider.getValue() * 100));
-
         String fname = path.getFileName().toString().toLowerCase();
         boolean mayHaveAlpha = fname.endsWith(".webm") || fname.endsWith(".mov");
         if (mayHaveAlpha) {
@@ -1156,7 +1166,7 @@ public class MediaPane extends StackPane {
         } else {
             // Normal path: VLC handles everything.
             pauseOnFirstFrame = !autoPlay;
-            vlcPlayer.media().play(path.toString());
+            playVlc(path.toString());
         }
 
         onStatusUpdate.accept(path.getFileName().toString());
@@ -1428,14 +1438,7 @@ public class MediaPane extends StackPane {
             return;
         }
         if (vlcPlayer != null) {
-            // Save resume position before releasing the player
-            if (currentVideoPath != null) {
-                long pos = vlcPlayer.status().time();
-                long len = vlcPlayer.status().length();
-                boolean nearEnd = len > 0 && pos >= len - 30_000;
-                onSavePosition.accept(currentVideoPath, (nearEnd || pos < 10_000) ? 0L : pos);
-            }
-            vlcPlayer.controls().stop();
+            stopVlc();   // also saves the resume position
             vlcPlayer.release();
             vlcPlayer = null;
         }
@@ -1588,17 +1591,41 @@ public class MediaPane extends StackPane {
         }
     }
 
-    /**
-     * Prefetch an image in the background so it is ready when {@link #showImage} is called.
-     * Keeps a small cache (max 4 entries); evicts all when full.
-     */
+    /** Start loading an image in the background so it is ready when {@link #showImage} is called. */
     public void prefetchImage(Path path) {
-        String key = path.toUri().toString();
-        if (prefetchCache.containsKey(key)) return;
-        if (prefetchCache.size() >= 4) prefetchCache.clear();
-        // Background load — the Image constructor with backgroundLoading=true
-        Image img = new Image(key, true);
-        prefetchCache.put(key, img);
+        String name = path.getFileName().toString().toLowerCase();
+        if (name.endsWith(".webp") || name.endsWith(".ico")) return;   // not decodable by JavaFX
+        cachedImage(path);
+    }
+
+    /** Returns the image from the cache, or starts a background load and caches it. */
+    private Image cachedImage(Path path) {
+        // The timestamp in the key makes an edited file load fresh.
+        String key = path + "|" + path.toFile().lastModified();
+        Image img = imageCache.get(key);
+        if (img == null || img.isError()) {
+            img = new Image(path.toUri().toString(), true);
+            imageCache.put(key, img);
+        }
+        long bytes = 0;
+        for (Image i : imageCache.values()) bytes += imageBytes(i);
+        var it = imageCache.values().iterator();
+        while (bytes > IMAGE_CACHE_BYTES && imageCache.size() > 2) {   // always keep current + next
+            bytes -= imageBytes(it.next());
+            it.remove();
+        }
+        return img;
+    }
+
+    private static long imageBytes(Image i) { return (long) (i.getWidth() * i.getHeight() * 4); }
+
+    /** Abandon an image that is still decoding because something else is being shown instead. */
+    private void cancelPendingImage() {
+        if (pendingImage != null && pendingImage.getProgress() < 1.0) {
+            imageCache.values().remove(pendingImage);
+            pendingImage.cancel();
+        }
+        pendingImage = null;
     }
 
     // ── Toast ─────────────────────────────────────────────────────────────────
@@ -3054,12 +3081,13 @@ public class MediaPane extends StackPane {
                 if (n.doubleValue() >= 1.0) {
                     if (!img.isError() && img.getWidth() > 0) {
                         Platform.runLater(() -> {
+                            if (pendingImage != img) return; // navigated away
                             imageView.setImage(img);
                             zoomFit();
                             onStatusUpdate.accept(formatImageStatus(path, img));
                         });
                     } else {
-                        Platform.runLater(() -> fallbackLoadImageIO(path));
+                        Platform.runLater(() -> { if (pendingImage == img) fallbackLoadImageIO(path); });
                     }
                 }
             });
@@ -3068,7 +3096,9 @@ public class MediaPane extends StackPane {
 
     /** Apply image with fade-in — called after the fade-out completes. */
     private void applyImageWithFadeIn(Image img, Path path) {
+        if (pendingImage != img) return; // navigated away during the fade-out
         Runnable doFadeIn = () -> {
+            if (pendingImage != img) return; // navigated away
             imageView.setImage(img);
             Platform.runLater(() -> {
                 zoomFit();
@@ -3087,55 +3117,13 @@ public class MediaPane extends StackPane {
             img.progressProperty().addListener((obs, o, n) -> {
                 if (n.doubleValue() >= 1.0) {
                     if (!img.isError() && img.getWidth() > 0) Platform.runLater(doFadeIn);
-                    else Platform.runLater(() -> fallbackLoadImageIO(path));
+                    else Platform.runLater(() -> { if (pendingImage == img) fallbackLoadImageIO(path); });
                 }
             });
         }
     }
 
     // ── ImageIO fallback (CMYK JPEG, TIFF, ICO, WebP static, etc.) ──────────
-
-    /**
-     * Returns {@code true} if the file is a JPEG encoded in CMYK colour space.
-     * JavaFX loads CMYK JPEGs without setting {@code isError()=true} but renders
-     * them as a blank/black image, so we detect them upfront and skip to the
-     * ImageIO fallback which handles CMYK correctly.
-     *
-     * <p>Detection strategy: scan for a JPEG SOF (Start Of Frame) marker that
-     * reports 4 colour components, which is the signature of CMYK/YCCK.</p>
-     */
-    private static boolean isCmykJpeg(Path path) {
-        try (InputStream is = Files.newInputStream(path)) {
-            // Check JPEG magic bytes
-            if (is.read() != 0xFF || is.read() != 0xD8) return false;
-            byte[] buf = new byte[4];
-            while (true) {
-                int b = is.read();
-                if (b == -1) break;
-                if ((b & 0xFF) != 0xFF) continue;
-                int marker = is.read() & 0xFF;
-                if (marker == 0xD9 || marker == 0xDA) break; // EOI or SOS — stop
-                // SOF markers: C0..C3, C5..C7, C9..CB, CD..CF (baseline and progressive)
-                if ((marker >= 0xC0 && marker <= 0xC3) ||
-                    (marker >= 0xC5 && marker <= 0xC7) ||
-                    (marker >= 0xC9 && marker <= 0xCB) ||
-                    (marker >= 0xCD && marker <= 0xCF)) {
-                    // SOF segment: length(2) + precision(1) + height(2) + width(2) + components(1)
-                    // Skip the first 7 bytes, then read components byte
-                    is.skipNBytes(7);
-                    int components = is.read() & 0xFF;
-                    return components == 4; // CMYK or YCCK
-                } else {
-                    // Skip this segment
-                    if (is.read(buf, 0, 2) < 2) break;
-                    int segLen = ((buf[0] & 0xFF) << 8) | (buf[1] & 0xFF);
-                    if (segLen < 2) break;
-                    is.skipNBytes(segLen - 2);
-                }
-            }
-        } catch (Exception ignored) {}
-        return false;
-    }
 
     /**
      * Decode an image via Java ImageIO + AWT.  Handles CMYK JPEG, TIFF (Java 9+),
@@ -3745,6 +3733,50 @@ public class MediaPane extends StackPane {
     }
 
     /**
+     * Load the native VLC and FFmpeg libraries in the background, so that opening the first
+     * video does not freeze the window while they initialise.
+     */
+    public static void warmUpVlc() {
+        if (vlcChecked) return;
+        Thread t = new Thread(() -> {
+            ensureVlcFactory();
+            try { avformat_free_context(avformat_alloc_context()); } catch (Throwable ignored) {}
+        }, "video-warmup");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    private void playVlc(String mrl, String... options) {
+        vlcPlayer.audio().setVolume(muted ? 0 : (int) (volumeSlider.getValue() * 100));
+        vlcStarted = true;
+        vlcPlayer.media().play(mrl, options);
+    }
+
+    /**
+     * Save the resume position and stop VLC, if it is playing.
+     * Keep this on the FX thread: ending VLC's threads while the UI carries on allocating
+     * makes a JVM/Windows loader-lock deadlock far more likely (see JVM options in pom.xml).
+     */
+    private void stopVlc() {
+        if (vlcPlayer == null || !vlcStarted) return;
+        vlcStarted = false;
+        if (currentVideoPath != null) {
+            long pos = vlcPlayer.status().time();
+            long len = vlcPlayer.status().length();
+            boolean nearEnd = len > 0 && pos >= len - 30_000;
+            onSavePosition.accept(currentVideoPath, (nearEnd || pos < 10_000) ? 0L : pos);
+        }
+        vlcPlayer.controls().stop();
+    }
+
+    /** Make {@code s} the target for decoded frames and show it. Callable from any thread. */
+    private void installSurface(VideoSurface s) {
+        videoSurface = s;
+        videoImage   = s.image;
+        Platform.runLater(() -> { if (videoSurface == s) videoView.setImage(s.image); });
+    }
+
+    /**
      * Creates the {@link CallbackMediaPlayer} for this pane and wires up the
      * BGRA video surface (supports full alpha channel) and the event adapter.
      */
@@ -3756,39 +3788,28 @@ public class MediaPane extends StackPane {
             @Override
             public BufferFormat getBufferFormat(int sourceWidth, int sourceHeight) {
                 // In alpha mode the FFmpeg thread owns videoImage — do not overwrite it.
-                if (!alphaMode) {
-                    WritableImage img = new WritableImage(sourceWidth, sourceHeight);
-                    videoImage = img;               // volatile write — render callback reads this
-                    Platform.runLater(() -> videoView.setImage(img));
-                }
-                // BGRA: 4 bytes/px, order B G R A — VLC outputs straight (non-pre-multiplied) alpha,
-                // so the render callback uses getByteBgraInstance() (not the Pre variant).
-                // VLC fills A=0xFF for opaque video; real alpha for VP9α / ProRes 4444.
+                if (!alphaMode) installSurface(new VideoSurface(sourceWidth, sourceHeight));
+                // BGRA: 4 bytes/px, order B G R A — VLC always fills A=0xFF here, so the frames
+                // can be copied unchanged into the premultiplied surface.
                 return new BufferFormat("BGRA", sourceWidth, sourceHeight,
                         new int[]{sourceWidth * 4}, new int[]{sourceHeight});
             }
             @Override
             public void newFormatSize(int sourceWidth, int sourceHeight, int outputWidth, int outputHeight) {
-                // Called when VLC reports a dynamic resolution change.
-                // Reallocate the WritableImage at the new output dimensions.
-                if (!alphaMode) {
-                    WritableImage img = new WritableImage(outputWidth, outputHeight);
-                    videoImage = img;
-                    Platform.runLater(() -> videoView.setImage(img));
-                }
+                // VLCJ calls this right after getBufferFormat() with the same buffer size.
             }
             @Override
             public void allocatedBuffers(ByteBuffer[] buffers) {
-                // Nothing to do — our WritableImage is allocated in getBufferFormat().
+                // Nothing to do — our surface is allocated in getBufferFormat().
             }
         };
 
-        // RenderCallback: receives decoded BGRA frames and paints into WritableImage.
+        // RenderCallback: receives decoded BGRA frames and copies them into the surface.
         // Called on VLC's decode thread — NOT the FX thread.
         // In alpha mode the FFmpeg thread owns videoImage; skip to avoid double-writes
         // that would cause the video to appear to play at 2× speed on first load.
         // VLCJ 4.12+: RenderCallback has lock/display/unlock — lock & unlock are no-ops
-        // here because WritableImage's PixelWriter is thread-safe for our usage.
+        // here because the frame is copied out inside display().
         CallbackVideoSurface surface = vlcFactory.videoSurfaces().newVideoSurface(bufFmt,
             new uk.co.caprica.vlcj.player.embedded.videosurface.callback.RenderCallback() {
                 @Override
@@ -3797,17 +3818,18 @@ public class MediaPane extends StackPane {
                 public void display(MediaPlayer mp, ByteBuffer[] nativeBuffers,
                                     BufferFormat bufferFormat, int displayWidth, int displayHeight) {
                     if (alphaMode) return;
-                    WritableImage img = videoImage;
-                    if (img == null) return;
-                    img.getPixelWriter().setPixels(
-                            0, 0, bufferFormat.getWidth(), bufferFormat.getHeight(),
-                            PixelFormat.getByteBgraInstance(),
-                            nativeBuffers[0], bufferFormat.getPitches()[0]);
+                    VideoSurface s = videoSurface;
+                    if (s == null || s.width != bufferFormat.getWidth()
+                                  || s.height != bufferFormat.getHeight()) return;
+                    s.copyFrom(nativeBuffers[0]);
+                    s.present();
                     // Pause-on-first-frame: triggered here (after pixels are written) rather than
                     // on the 'playing' event, so the frame is already visible when VLC pauses.
                     if (pauseOnFirstFrame) {
                         pauseOnFirstFrame = false;
-                        Platform.runLater(() -> { if (vlcPlayer != null) vlcPlayer.controls().pause(); });
+                        Platform.runLater(() -> {   // skipped if the user has already moved on
+                            if (vlcPlayer != null && vlcStarted) vlcPlayer.controls().pause();
+                        });
                     }
                     if (videoLoading) onFirstFrameArrived();
                 }
@@ -3844,7 +3866,8 @@ public class MediaPane extends StackPane {
             public void playing(MediaPlayer mp) {
                 // Apply stored playback rate every time playback (re)starts so it
                 // survives pause/resume and video-to-video transitions.
-                if (playbackRate != 1.0f) mp.controls().setRate(playbackRate);
+                // (via submit: VLC must not be called from its own event thread)
+                if (playbackRate != 1.0f) mp.submit(() -> mp.controls().setRate(playbackRate));
                 // Apply deferred seek (resume position) after audio is flowing,
                 // not synchronously inside the playing callback — doing it here
                 // on VLC's event thread can disrupt audio pipeline init.
@@ -3857,21 +3880,21 @@ public class MediaPane extends StackPane {
                 }
                 // Start the FFmpeg decode thread now that VLC audio is confirmed running.
                 // This synchronises A/V start time so neither gets ahead of the other.
-                if (pendingAlphaStart) {
+                // On the FX thread, and only if the user has not navigated away since.
+                Platform.runLater(() -> {
+                    if (!pendingAlphaStart || !alphaMode) return;
                     pendingAlphaStart = false;
                     startAlphaFfmpegAt(0);
                     // Non-autoplay: pause VLC immediately (FFmpeg will show first frame then wait)
-                    if (apPaused) {
-                        mp.controls().pause();
-                    }
-                }
+                    if (apPaused && vlcPlayer != null) vlcPlayer.controls().pause();
+                });
                 Platform.runLater(() -> {
                     playPauseBtn.setText("⏸");
                     // Start 60 fps CC timer so word highlights update every frame.
                     if (vlcCCTimer == null) {
                         vlcCCTimer = new javafx.animation.AnimationTimer() {
                             @Override public void handle(long now) {
-                                if (vlcPlayer != null)
+                                if (vlcPlayer != null && (ccVisible || ccPane.isVisible()))
                                     updateCC(Duration.millis(vlcPlayer.status().time()));
                             }
                         };
@@ -3881,11 +3904,12 @@ public class MediaPane extends StackPane {
             }
             @Override
             public void paused(MediaPlayer mp) {
-                long time = mp.status().time();
+                // Never query VLC on this thread: stop() holds VLC's lock while waiting for this
+                // handler to return, so status().time() here deadlocks when both coincide.
                 Platform.runLater(() -> {
                     playPauseBtn.setText("▶");
                     if (vlcCCTimer != null) vlcCCTimer.stop();
-                    updateCC(Duration.millis(time));
+                    if (vlcPlayer != null && ccVisible) updateCC(Duration.millis(vlcPlayer.status().time()));
                 });
             }
             @Override
@@ -4201,7 +4225,7 @@ public class MediaPane extends StackPane {
             // ffprobe unavailable or failed: fall back to normal VLC playback (no alpha)
             alphaMode = false;
             pauseOnFirstFrame = !autoPlay;
-            vlcPlayer.media().play(path.toString());
+            playVlc(path.toString());
             Platform.runLater(() -> onStatusUpdate.accept(
                     path.getFileName() + "  (alpha probe failed — playing via VLC)"));
             return;
@@ -4211,10 +4235,8 @@ public class MediaPane extends StackPane {
         apRawH = apH;
 
         // Allocate the frame image and wire it into the video view
-        WritableImage img = new WritableImage(apW, apH);
-        videoImage = img;
+        installSurface(new VideoSurface(apW, apH));
         Platform.runLater(() -> {
-            videoView.setImage(img);
             if (apDurationMs > 0) timeDuration.setText(formatTime(Duration.millis(apDurationMs)));
             playPauseBtn.setText(apPaused ? "▶" : "⏸");
         });
@@ -4224,7 +4246,7 @@ public class MediaPane extends StackPane {
         // audio and video both begin from the same wall-clock moment.  Starting FFmpeg here
         // caused A/V desync on first load because VLC needs time to initialise its audio pipeline.
         pendingAlphaStart = true;
-        vlcPlayer.media().play(path.toString(), ":no-video");
+        playVlc(path.toString(), ":no-video");
     }
 
     /**
@@ -4301,8 +4323,8 @@ public class MediaPane extends StackPane {
 
             AVPacket pkt    = av_packet_alloc();
             AVFrame  frame  = av_frame_alloc();
-            byte[]   bgra   = new byte[bgraSize];
-            PixelFormat<ByteBuffer> fmt = PixelFormat.getByteBgraInstance();
+            VideoSurface    surface   = videoSurface;
+            AlphaConverter  converter = new AlphaConverter(w, h);
 
             // PTS-based timing: use actual frame presentation timestamps instead of
             // a fixed frame interval derived from apFps.  This is immune to any fps
@@ -4364,6 +4386,7 @@ public class MediaPane extends StackPane {
                         if (r < 0) break; // EAGAIN or EOF from decoder
 
                         int frameFmt = frame.format();
+                        boolean sizeOk = surface != null && surface.width == w && surface.height == h;
                         if (frameFmt == AV_PIX_FMT_YUVA420P) {
                             // VP9 alpha (WebM): swscale correctly preserves alpha for yuva420p → bgra
                             if (swsCtxHolder[0] == null)
@@ -4374,10 +4397,11 @@ public class MediaPane extends StackPane {
                             if (swsCtxHolder[0] == null) { av_frame_unref(frame); continue; }
                             sws_scale(swsCtxHolder[0], frame.data(), frame.linesize(),
                                       0, frame.height(), dstFrame.data(), dstFrame.linesize());
-                            dstFrame.data(0).get(bgra, 0, bgraSize);
+                            if (sizeOk) converter.premultiply(
+                                    dstFrame.data(0).capacity(bgraSize).asBuffer(), surface.pixels);
                         } else if (av_pix_fmt_count_planes(frameFmt) == 4) {
                             // yuva444p10le etc. (ProRes 4444): swscale drops alpha; convert manually
-                            avFrameToBgra(frame, bgra, w, h);
+                            if (sizeOk) converter.convertYuva(frame, surface.pixels);
                         } else {
                             // Opaque video: lazy-create swsCtx and use swscale
                             if (swsCtxHolder[0] == null && frameFmt != AV_PIX_FMT_NONE) {
@@ -4389,13 +4413,12 @@ public class MediaPane extends StackPane {
                             if (swsCtxHolder[0] == null) { av_frame_unref(frame); continue; }
                             sws_scale(swsCtxHolder[0], frame.data(), frame.linesize(),
                                       0, frame.height(), dstFrame.data(), dstFrame.linesize());
-                            dstFrame.data(0).get(bgra, 0, bgraSize);
+                            // May still carry alpha in a packed format (e.g. Animation .mov = ARGB)
+                            if (sizeOk) converter.premultiply(
+                                    dstFrame.data(0).capacity(bgraSize).asBuffer(), surface.pixels);
                         }
                         av_frame_unref(frame);
-
-                        WritableImage wimg = videoImage;
-                        if (wimg != null && (int)wimg.getWidth() == w && (int)wimg.getHeight() == h)
-                            wimg.getPixelWriter().setPixels(0, 0, w, h, fmt, ByteBuffer.wrap(bgra), w * 4);
+                        if (sizeOk) surface.present();
 
                         // ── Timing ───────────────────────────────────────────
                         if (firstFrame) {
@@ -4469,83 +4492,10 @@ public class MediaPane extends StackPane {
         apThread.start();
     }
 
-    /**
-     * Convert a decoded AVFrame (any planar YUV+alpha format) to packed BGRA.
-     * Handles yuva420p (VP9 alpha), yuva444p (8-bit), yuva444p10le (ProRes 4444 10-bit), etc.
-     * Uses the pixel-format descriptor to determine chroma subsampling and bit depth automatically.
-     * BT.601 limited-range YCbCr→RGB; alpha copied unchanged (scaled to 8-bit for >8-bit depths).
-     */
-    private static void avFrameToBgra(AVFrame frame, byte[] bgra, int w, int h) {
-        int fmt = frame.format();
-        // Derive subsampling and depth from the pixel-format descriptor.
-        // Falls back to yuva444p10le params (ProRes 4444 10-bit) if descriptor is unavailable.
-        int chromaShiftW, chromaShiftH, bytesPerSamp, depthShift;
-        org.bytedeco.ffmpeg.avutil.AVPixFmtDescriptor desc = av_pix_fmt_desc_get(fmt);
-        if (desc != null && !desc.isNull()) {
-            chromaShiftW = desc.log2_chroma_w();  // 1 = half-width (420), 0 = full (444)
-            chromaShiftH = desc.log2_chroma_h();
-            int depth    = desc.comp(0).depth();  // bits per sample: 8, 10, 12, 16
-            bytesPerSamp = depth > 8 ? 2 : 1;
-            depthShift   = depth > 8 ? depth - 8 : 0;
-        } else {
-            // Fallback: assume yuva444p10le (ProRes 4444 10-bit, the most common ProRes alpha format)
-            chromaShiftW = 0; chromaShiftH = 0; bytesPerSamp = 2; depthShift = 2;
-        }
-
-        int yStride = frame.linesize(0);
-        int uStride = frame.linesize(1);
-        int vStride = frame.linesize(2);
-        int aStride = frame.linesize(3);
-
-        int uvH = h >> chromaShiftH;
-        // Bulk-copy native plane buffers to Java arrays (one JNI call each, not per pixel)
-        byte[] yBuf = new byte[h   * yStride];
-        byte[] uBuf = new byte[uvH * uStride];
-        byte[] vBuf = new byte[uvH * vStride];
-        byte[] aBuf = new byte[h   * aStride];
-        frame.data(0).get(yBuf);
-        frame.data(1).get(uBuf);
-        frame.data(2).get(vBuf);
-        frame.data(3).get(aBuf);
-
-        for (int row = 0; row < h; row++) {
-            int uvRow = row >> chromaShiftH;
-            for (int col = 0; col < w; col++) {
-                int uvCol = col >> chromaShiftW;
-                int Y, U, V, A;
-                if (bytesPerSamp == 1) {
-                    Y = yBuf[row  * yStride + col]           & 0xFF;
-                    U = uBuf[uvRow * uStride + uvCol]        & 0xFF;
-                    V = vBuf[uvRow * vStride + uvCol]        & 0xFF;
-                    A = aBuf[row  * aStride + col]           & 0xFF;
-                } else {
-                    // 2-byte LE sample (10/12/16-bit) — shift to 8-bit range
-                    int yOff = row  * yStride + col  * 2;
-                    int uOff = uvRow * uStride + uvCol * 2;
-                    int vOff = uvRow * vStride + uvCol * 2;
-                    int aOff = row  * aStride + col  * 2;
-                    Y = ((yBuf[yOff] & 0xFF) | ((yBuf[yOff+1] & 0xFF) << 8)) >> depthShift;
-                    U = ((uBuf[uOff] & 0xFF) | ((uBuf[uOff+1] & 0xFF) << 8)) >> depthShift;
-                    V = ((vBuf[vOff] & 0xFF) | ((vBuf[vOff+1] & 0xFF) << 8)) >> depthShift;
-                    A = ((aBuf[aOff] & 0xFF) | ((aBuf[aOff+1] & 0xFF) << 8)) >> depthShift;
-                }
-                Y -= 16; U -= 128; V -= 128;
-                int r = avClamp(298 * Y + 409 * V + 128);
-                int g = avClamp(298 * Y - 100 * U - 208 * V + 128);
-                int b = avClamp(298 * Y + 516 * U + 128);
-                int di = (row * w + col) << 2;
-                bgra[di]     = (byte) b;
-                bgra[di + 1] = (byte) g;
-                bgra[di + 2] = (byte) r;
-                bgra[di + 3] = (byte) A;
-            }
-        }
-    }
-    private static int avClamp(int v) { v >>= 8; return v < 0 ? 0 : (v > 255 ? 255 : v); }
-
     /** Stop the JavaCPP FFmpeg decode thread and clear alpha mode state. */
     private void stopAlphaVideo() {
         apStopped = true;
+        pendingAlphaStart = false;
         if (apThread != null) { apThread.interrupt(); apThread = null; }
         alphaMode = false;
     }
@@ -4568,6 +4518,7 @@ public class MediaPane extends StackPane {
     }
 
     private void disposeVideo() {
+        cancelPendingImage();
         stopGifAnimation();
         if (alphaMode) stopAlphaVideo();
         if (controlFadeTimer != null) { controlFadeTimer.stop(); controlFadeTimer = null; }
@@ -4583,14 +4534,7 @@ public class MediaPane extends StackPane {
             videoView.setVisible(true);
             usingFxMedia = false;
         }
-        // Save resume position before stopping
-        if (vlcPlayer != null && currentVideoPath != null) {
-            long pos = vlcPlayer.status().time();
-            long len = vlcPlayer.status().length();
-            boolean nearEnd = len > 0 && pos >= len - 30_000;
-            onSavePosition.accept(currentVideoPath, (nearEnd || pos < 10_000) ? 0L : pos);
-        }
-        if (vlcPlayer != null) vlcPlayer.controls().stop();
+        stopVlc();   // also saves the resume position
         if (seekPrevPopup != null) seekPrevPopup.setVisible(false);
         seekPrevGen.incrementAndGet();   // discard any in-flight preview task
         seekPrevCache.clear();

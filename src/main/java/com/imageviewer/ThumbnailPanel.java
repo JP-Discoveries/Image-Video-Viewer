@@ -133,6 +133,9 @@ public class ThumbnailPanel extends VBox {
     /** Tracks the last normally-selected index so Shift+click has an anchor. */
     private int shiftAnchorIdx = -1;
 
+    /** Original index last passed to {@link #select}; re-selected when the list is rebuilt. */
+    private int selectedOriginal = -1;
+
     /** True while select() is setting the selection programmatically — prevents the
      *  selectedIndexProperty listener from firing onSelect (which would cause a
      *  re-entrant navigateTo call and double-load the same MediaPlayer). */
@@ -148,7 +151,11 @@ public class ThumbnailPanel extends VBox {
     /** Paths that have already been submitted to thumbPool — prevents duplicate tasks. */
     private final Set<Path> submitted = ConcurrentHashMap.newKeySet();
 
-    private final ExecutorService thumbPool = new ThreadPoolExecutor(
+    /** File → cell currently showing it. Written on the FX thread; loaders read it to skip
+     *  files that were scrolled past before their turn came. */
+    private final Map<MediaFile, ThumbnailCell> visibleCells = new ConcurrentHashMap<>();
+
+    private final ThreadPoolExecutor thumbPool = new ThreadPoolExecutor(
             4, 4, 60L, TimeUnit.SECONDS,
             new ArrayBlockingQueue<>(200),
             r -> { Thread t = new Thread(r, "thumb-loader"); t.setDaemon(true); return t; },
@@ -228,7 +235,7 @@ public class ThumbnailPanel extends VBox {
                 shiftAnchorIdx = displayIdx;
                 if (!programmaticSelect) {
                     int origIdx = toOriginal(displayIdx);
-                    onSelect.accept(origIdx);
+                    if (origIdx >= 0) onSelect.accept(origIdx);
                 }
             }
         });
@@ -253,6 +260,7 @@ public class ThumbnailPanel extends VBox {
             boolean isCtrl  = e.isControlDown();
             boolean isShift = e.isShiftDown();
             if (!isAlt && !isCtrl && !isShift) return;
+            if (origIdx < 0) { e.consume(); return; }   // file has just gone away
 
             if (isAlt && !isShift) {
                 onAltSelect.accept(origIdx);
@@ -262,9 +270,8 @@ public class ThumbnailPanel extends VBox {
                 int anchor = shiftAnchorIdx >= 0 ? shiftAnchorIdx : displayIdx;
                 int lo = Math.min(anchor, displayIdx);
                 int hi = Math.max(anchor, displayIdx);
-                int[] range = new int[hi - lo + 1];
-                for (int i = lo; i <= hi; i++) range[i - lo] = toOriginal(i);
-                onQueueRange.accept(range);
+                onQueueRange.accept(java.util.stream.IntStream.rangeClosed(lo, hi)
+                        .map(this::toOriginal).filter(i -> i >= 0).toArray());
             }
             e.consume();
         });
@@ -277,7 +284,24 @@ public class ThumbnailPanel extends VBox {
     public void setFiles(List<MediaFile> items) {
         cancelAllThumbnails();
         fullList = new ArrayList<>(items);
+        remapDisplayed();
         applyFilterAndSort();
+    }
+
+    /**
+     * Point the rows on screen at their files' positions in the new list right away, so a click
+     * before the background sort finishes still acts on the file that was clicked.
+     */
+    private void remapDisplayed() {
+        Map<Path, Integer> pos = new HashMap<>();
+        for (int i = 0; i < fullList.size(); i++) pos.put(fullList.get(i).getPath(), i);
+        originalToDisplay.clear();
+        List<MediaFile> shown = listView.getItems();
+        for (int d = 0; d < displayToOriginal.size() && d < shown.size(); d++) {
+            int orig = pos.getOrDefault(shown.get(d).getPath(), -1);   // -1: no longer listed
+            displayToOriginal.set(d, orig);
+            if (orig >= 0) originalToDisplay.put(orig, d);
+        }
     }
 
     /**
@@ -286,6 +310,7 @@ public class ThumbnailPanel extends VBox {
      * its cell is simply not selected, but no error is thrown.
      */
     public void select(int originalIndex) {
+        selectedOriginal = originalIndex;
         Integer displayIdx = originalToDisplay.get(originalIndex);
         if (displayIdx != null) {
             int di = displayIdx.intValue();
@@ -430,7 +455,14 @@ public class ThumbnailPanel extends VBox {
                 displayIndexByPath.putAll(idxByPath);
                 originalToDisplay.clear();
                 originalToDisplay.putAll(origToDisp);
+                // Rows shift under the selection here; that must not count as the user picking one.
+                programmaticSelect = true;
                 listView.getItems().setAll(displayFiles);
+                Integer sel = originalToDisplay.get(selectedOriginal);
+                if (sel != null) listView.getSelectionModel().clearAndSelect(sel);
+                else             listView.getSelectionModel().clearSelection();
+                programmaticSelect = false;
+                listView.refresh();   // re-request thumbnails whose queued loads were cancelled
                 sortCb.run();
             });
         });
@@ -445,44 +477,62 @@ public class ThumbnailPanel extends VBox {
     // ── Async thumbnail loader ────────────────────────────────────────────────
 
     void requestThumbnailLoad(MediaFile file) {
-        if (file.getThumbnail() != null) return;
-        if (!submitted.add(file.getPath())) return; // already queued
+        if (file.getThumbnail() != null || file.isThumbnailFailed()) return;
         Path path = file.getPath();
+        if (!submitted.add(path)) return; // already queued
         thumbPool.execute(new ThumbTask(path, () -> {
-            Image img = loadThumbnail(file); // may set hasAudio via generateVideoThumbnail
-            submitted.remove(path);
+            // Scrolled past before we got here? Drop it; the cell asks again when it returns.
+            if (!visibleCells.containsKey(file)) {
+                submitted.remove(path);
+                // Re-check: the cell may have come back between the two lines above.
+                if (!visibleCells.containsKey(file) || !submitted.add(path)) return;
+            }
+
+            Image img = file.getThumbnail();
+            if (img == null) img = loadThumbnail(file); // may set hasAudio via generateVideoThumbnail
+            boolean cancelled = !submitted.remove(path);
+
+            if (img != null)     file.setThumbnail(img);
+            else if (!cancelled) file.setThumbnailFailed(true);
+            Platform.runLater(() -> refreshCell(file));
 
             // Audio detection for videos whose sidecar was already on disk
             // (generateVideoThumbnail was skipped so hasAudio was never set above).
-            if (file.isVideo() && file.getHasAudio() == null) {
+            // Done after the picture is on screen — probing can be slow.
+            if (img != null && file.isVideo() && file.getHasAudio() == null) {
                 file.setHasAudio(probeHasAudio(path));
+                Platform.runLater(() -> refreshCell(file));
             }
-
-            if (img != null) file.setThumbnail(img);
-
-            // O(1) cell refresh — no indexOf() scan needed.
-            Platform.runLater(() -> {
-                Integer d = displayIndexByPath.get(path);
-                if (d != null) listView.getItems().set(d, file);
-            });
         }));
     }
 
+    /** Redraw the one cell showing {@code file}, if it is on screen. */
+    private void refreshCell(MediaFile file) {
+        ThumbnailCell cell = visibleCells.get(file);
+        if (cell != null && cell.getItem() == file) cell.showItem(file);
+    }
+
     /** Returns true if the file has at least one audio stream (via JavaCPP avformat). */
-    private boolean probeHasAudio(Path filePath) {
+    static boolean probeHasAudio(Path filePath) {
         try {
             AVFormatContext fmtCtx = avformat_alloc_context();
             if (avformat_open_input(fmtCtx, filePath.toString(), null, null) < 0) return false;
-            avformat_find_stream_info(fmtCtx, (PointerPointer) null);
-            boolean found = false;
-            for (int i = 0; i < fmtCtx.nb_streams(); i++) {
-                if (fmtCtx.streams(i).codecpar().codec_type() == AVMEDIA_TYPE_AUDIO) {
-                    found = true; break;
-                }
+            // Most containers list their streams in the header, so the slow
+            // find_stream_info pass is only needed when no audio shows up there.
+            boolean found = hasAudioStream(fmtCtx);
+            if (!found) {
+                avformat_find_stream_info(fmtCtx, (PointerPointer) null);
+                found = hasAudioStream(fmtCtx);
             }
             avformat_close_input(fmtCtx);
             return found;
         } catch (Exception ignored) { return false; }
+    }
+
+    private static boolean hasAudioStream(AVFormatContext fmtCtx) {
+        for (int i = 0; i < fmtCtx.nb_streams(); i++)
+            if (fmtCtx.streams(i).codecpar().codec_type() == AVMEDIA_TYPE_AUDIO) return true;
+        return false;
     }
 
     /**
@@ -497,6 +547,7 @@ public class ThumbnailPanel extends VBox {
 
     /** Clear submission set so stale tasks bail out when a new folder is loaded. */
     private void cancelAllThumbnails() {
+        thumbPool.getQueue().clear();
         submitted.clear();
     }
 
@@ -579,7 +630,8 @@ public class ThumbnailPanel extends VBox {
 
         // ── 4. Video — try to generate sidecar via FFmpeg, fall back to icon ────
         if (file.isVideo()) {
-            Image generated = generateVideoThumbnail(file);
+            Path path = file.getPath();
+            Image generated = generateVideoThumbnail(file, LOAD_W, LOAD_H, () -> !submitted.contains(path));
             if (generated != null) return generated;
         }
         return VIDEO_ICON;
@@ -744,9 +796,11 @@ public class ThumbnailPanel extends VBox {
 
     /**
      * Seeks to 10% of video duration, decodes one frame via JavaCPP FFmpeg,
-     * scales to 640 px wide, saves as sidecar JPEG, returns a scaled JavaFX Image.
+     * scales to 640 px wide, saves as sidecar JPEG, returns a JavaFX Image that fits
+     * {@code maxW}×{@code maxH}. Stops early and returns null once {@code cancelled} is true.
      */
-    private Image generateVideoThumbnail(MediaFile file) {
+    static Image generateVideoThumbnail(MediaFile file, double maxW, double maxH,
+                                        java.util.function.BooleanSupplier cancelled) {
         Path parent = file.getPath().getParent();
         if (parent == null) return null;
 
@@ -777,7 +831,7 @@ public class ThumbnailPanel extends VBox {
             }
             file.setHasAudio(hasAudio);
 
-            if (vidStream < 0 || !submitted.contains(filePath)) {
+            if (vidStream < 0 || cancelled.getAsBoolean()) {
                 avformat_close_input(fmtCtx); return null;
             }
 
@@ -802,7 +856,7 @@ public class ThumbnailPanel extends VBox {
             AVFrame  frame = av_frame_alloc();
             boolean  got   = false;
             outer:
-            while (submitted.contains(filePath) && av_read_frame(fmtCtx, pkt) >= 0) {
+            while (!cancelled.getAsBoolean() && av_read_frame(fmtCtx, pkt) >= 0) {
                 if (pkt.stream_index() != vidStream) { av_packet_unref(pkt); continue; }
                 if (avcodec_send_packet(codecCtx, pkt) >= 0) {
                     av_packet_unref(pkt);
@@ -813,7 +867,7 @@ public class ThumbnailPanel extends VBox {
             }
 
             Image result = null;
-            if (got && submitted.contains(filePath)) {
+            if (got && !cancelled.getAsBoolean()) {
                 // ── 5. Scale to 640 px wide, convert to RGB24 for JPEG ───────
                 int srcW   = frame.width(), srcH = frame.height();
                 int thumbW = Math.min(640, srcW);
@@ -844,13 +898,21 @@ public class ThumbnailPanel extends VBox {
                                                        |  (rgbBytes[base+2] & 0xFF);
                         }
                     bi.getRaster().setDataElements(0, 0, thumbW, thumbH, pixels);
-                    javax.imageio.ImageIO.write(bi, "jpg", out.toFile());
+                    // Write to a temp file first: the sidebar and the browser may work on the same
+                    // video at once, and neither should ever read a half-written JPEG.
+                    Path tmp = Files.createTempFile(tDir, "thumb", ".tmp");
+                    try {
+                        javax.imageio.ImageIO.write(bi, "jpg", tmp.toFile());
+                        Files.move(tmp, out, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+                    } finally {
+                        Files.deleteIfExists(tmp);
+                    }
 
                     sws_freeContext(swsCtx);
                     av_frame_free(dst);
 
                     if (Files.exists(out))
-                        result = new Image(out.toUri().toString(), LOAD_W, LOAD_H, true, true, false);
+                        result = new Image(out.toUri().toString(), maxW, maxH, true, true, false);
                 }
             }
 
@@ -985,27 +1047,29 @@ public class ThumbnailPanel extends VBox {
      * "2" < "10" instead of "10" < "2" (lexicographic).
      */
     static int naturalCompare(String a, String b) {
-        String sa = a.toLowerCase();
-        String sb = b.toLowerCase();
-        int ia = 0, ib = 0;
-        while (ia < sa.length() && ib < sb.length()) {
-            boolean da = Character.isDigit(sa.charAt(ia));
-            boolean db = Character.isDigit(sb.charAt(ib));
-            if (da && db) {
+        // Runs without allocating, and compares digit runs of any length (Long.parseLong
+        // throws on names with 19+ digits, which used to abort the whole folder scan).
+        int la = a.length(), lb = b.length(), ia = 0, ib = 0;
+        while (ia < la && ib < lb) {
+            char ca = a.charAt(ia), cb = b.charAt(ib);
+            if (Character.isDigit(ca) && Character.isDigit(cb)) {
+                while (ia < la && Character.digit(a.charAt(ia), 10) == 0) ia++;
+                while (ib < lb && Character.digit(b.charAt(ib), 10) == 0) ib++;
                 int ea = ia, eb = ib;
-                while (ea < sa.length() && Character.isDigit(sa.charAt(ea))) ea++;
-                while (eb < sb.length() && Character.isDigit(sb.charAt(eb))) eb++;
-                long na = Long.parseLong(sa.substring(ia, ea));
-                long nb = Long.parseLong(sb.substring(ib, eb));
-                if (na != nb) return Long.compare(na, nb);
-                ia = ea; ib = eb;
+                while (ea < la && Character.isDigit(a.charAt(ea))) ea++;
+                while (eb < lb && Character.isDigit(b.charAt(eb))) eb++;
+                if (ea - ia != eb - ib) return Integer.compare(ea - ia, eb - ib); // more digits = larger
+                for (; ia < ea; ia++, ib++) {
+                    int cmp = Character.digit(a.charAt(ia), 10) - Character.digit(b.charAt(ib), 10);
+                    if (cmp != 0) return cmp;
+                }
             } else {
-                int cmp = Character.compare(sa.charAt(ia), sb.charAt(ib));
+                int cmp = Character.compare(Character.toLowerCase(ca), Character.toLowerCase(cb));
                 if (cmp != 0) return cmp;
                 ia++; ib++;
             }
         }
-        return Integer.compare(sa.length() - ia, sb.length() - ib);
+        return Integer.compare(la - ia, lb - ib);
     }
 
     // ── Formatting helpers ────────────────────────────────────────────────────
@@ -1149,7 +1213,7 @@ public class ThumbnailPanel extends VBox {
                 Integer displayIdx = displayIndexByPath.get(item.getPath());
                 if (displayIdx != null) {
                     int origIdx = toOriginal(displayIdx);
-                    buildContextMenu(origIdx, item).show(cellBox, e.getScreenX(), e.getScreenY());
+                    if (origIdx >= 0) buildContextMenu(origIdx, item).show(cellBox, e.getScreenX(), e.getScreenY());
                 }
                 e.consume();
             });
@@ -1157,8 +1221,15 @@ public class ThumbnailPanel extends VBox {
 
         @Override
         protected void updateItem(MediaFile item, boolean empty) {
+            if (getItem() != null) visibleCells.remove(getItem(), this);
             super.updateItem(item, empty);
-            if (empty || item == null) { setGraphic(null); return; }
+            if (empty || item == null) { setGraphic(null); thumbView.setImage(null); return; }
+            visibleCells.put(item, this);
+            showItem(item);
+        }
+
+        /** Sync every badge and the picture with the current state of {@code item}. */
+        void showItem(MediaFile item) {
 
             // Video play badge
             playBadge.setVisible(item.isVideo());

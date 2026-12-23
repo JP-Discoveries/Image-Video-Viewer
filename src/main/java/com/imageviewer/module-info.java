@@ -3,6 +3,7 @@ module com.imageviewer {
     requires transitive javafx.graphics;  // also exports javafx.print package
     requires java.desktop;   // ImageIO, AWT colour helpers
     requires java.xml;       // org.w3c.dom for GIF metadata parsing
+    requires jdk.unsupported; // ExtendedWatchEventModifier: watch subfolders on Windows
     requires com.fasterxml.jackson.databind;
     requires com.fasterxml.jackson.core;
     requires com.fasterxml.jackson.annotation;
