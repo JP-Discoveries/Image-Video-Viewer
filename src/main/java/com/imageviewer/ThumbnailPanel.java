@@ -133,6 +133,9 @@ public class ThumbnailPanel extends VBox {
     /** Tracks the last normally-selected index so Shift+click has an anchor. */
     private int shiftAnchorIdx = -1;
 
+    /** Original index last passed to {@link #select}; re-selected when the list is rebuilt. */
+    private int selectedOriginal = -1;
+
     /** True while select() is setting the selection programmatically — prevents the
      *  selectedIndexProperty listener from firing onSelect (which would cause a
      *  re-entrant navigateTo call and double-load the same MediaPlayer). */
@@ -232,7 +235,7 @@ public class ThumbnailPanel extends VBox {
                 shiftAnchorIdx = displayIdx;
                 if (!programmaticSelect) {
                     int origIdx = toOriginal(displayIdx);
-                    onSelect.accept(origIdx);
+                    if (origIdx >= 0) onSelect.accept(origIdx);
                 }
             }
         });
@@ -257,6 +260,7 @@ public class ThumbnailPanel extends VBox {
             boolean isCtrl  = e.isControlDown();
             boolean isShift = e.isShiftDown();
             if (!isAlt && !isCtrl && !isShift) return;
+            if (origIdx < 0) { e.consume(); return; }   // file has just gone away
 
             if (isAlt && !isShift) {
                 onAltSelect.accept(origIdx);
@@ -266,9 +270,8 @@ public class ThumbnailPanel extends VBox {
                 int anchor = shiftAnchorIdx >= 0 ? shiftAnchorIdx : displayIdx;
                 int lo = Math.min(anchor, displayIdx);
                 int hi = Math.max(anchor, displayIdx);
-                int[] range = new int[hi - lo + 1];
-                for (int i = lo; i <= hi; i++) range[i - lo] = toOriginal(i);
-                onQueueRange.accept(range);
+                onQueueRange.accept(java.util.stream.IntStream.rangeClosed(lo, hi)
+                        .map(this::toOriginal).filter(i -> i >= 0).toArray());
             }
             e.consume();
         });
@@ -281,7 +284,24 @@ public class ThumbnailPanel extends VBox {
     public void setFiles(List<MediaFile> items) {
         cancelAllThumbnails();
         fullList = new ArrayList<>(items);
+        remapDisplayed();
         applyFilterAndSort();
+    }
+
+    /**
+     * Point the rows on screen at their files' positions in the new list right away, so a click
+     * before the background sort finishes still acts on the file that was clicked.
+     */
+    private void remapDisplayed() {
+        Map<Path, Integer> pos = new HashMap<>();
+        for (int i = 0; i < fullList.size(); i++) pos.put(fullList.get(i).getPath(), i);
+        originalToDisplay.clear();
+        List<MediaFile> shown = listView.getItems();
+        for (int d = 0; d < displayToOriginal.size() && d < shown.size(); d++) {
+            int orig = pos.getOrDefault(shown.get(d).getPath(), -1);   // -1: no longer listed
+            displayToOriginal.set(d, orig);
+            if (orig >= 0) originalToDisplay.put(orig, d);
+        }
     }
 
     /**
@@ -290,6 +310,7 @@ public class ThumbnailPanel extends VBox {
      * its cell is simply not selected, but no error is thrown.
      */
     public void select(int originalIndex) {
+        selectedOriginal = originalIndex;
         Integer displayIdx = originalToDisplay.get(originalIndex);
         if (displayIdx != null) {
             int di = displayIdx.intValue();
@@ -434,7 +455,13 @@ public class ThumbnailPanel extends VBox {
                 displayIndexByPath.putAll(idxByPath);
                 originalToDisplay.clear();
                 originalToDisplay.putAll(origToDisp);
+                // Rows shift under the selection here; that must not count as the user picking one.
+                programmaticSelect = true;
                 listView.getItems().setAll(displayFiles);
+                Integer sel = originalToDisplay.get(selectedOriginal);
+                if (sel != null) listView.getSelectionModel().clearAndSelect(sel);
+                else             listView.getSelectionModel().clearSelection();
+                programmaticSelect = false;
                 listView.refresh();   // re-request thumbnails whose queued loads were cancelled
                 sortCb.run();
             });
@@ -1186,7 +1213,7 @@ public class ThumbnailPanel extends VBox {
                 Integer displayIdx = displayIndexByPath.get(item.getPath());
                 if (displayIdx != null) {
                     int origIdx = toOriginal(displayIdx);
-                    buildContextMenu(origIdx, item).show(cellBox, e.getScreenX(), e.getScreenY());
+                    if (origIdx >= 0) buildContextMenu(origIdx, item).show(cellBox, e.getScreenX(), e.getScreenY());
                 }
                 e.consume();
             });
