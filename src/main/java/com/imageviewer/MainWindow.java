@@ -257,8 +257,9 @@ public class MainWindow {
         thumbPanel.setOnMoveTo(this::moveFileTo);
         thumbPanel.setOnQueueToggle(this::addToSlideshowQueue);
         thumbPanel.setOnQueueRange(range -> {
+            Set<Integer> queued = new HashSet<>(slideshowQueue);
             for (int idx : range) {
-                if (!slideshowQueue.contains(idx)) slideshowQueue.add(idx);
+                if (queued.add(idx)) slideshowQueue.add(idx);
             }
             rebuildQueuePositions();
             setStatus(String.format("Added range to queue — %d file%s queued  (Shift+click to add ranges)",
@@ -2073,8 +2074,9 @@ public class MainWindow {
                     if (ref[0] != null) ref[0].refreshQueueBadges(queuePositions);
                 },
                 range -> {
+                    Set<Integer> queued = new HashSet<>(slideshowQueue);
                     for (int idx : range)
-                        if (!slideshowQueue.contains(idx)) slideshowQueue.add(idx);
+                        if (queued.add(idx)) slideshowQueue.add(idx);
                     rebuildQueuePositions();
                     if (ref[0] != null) ref[0].refreshQueueBadges(queuePositions);
                 },
@@ -2131,6 +2133,7 @@ public class MainWindow {
             Platform.runLater(() -> {
                 files.clear();
                 files.addAll(found);
+                if (found.stream().anyMatch(MediaFile::isVideo)) MediaPane.warmUpVlc();
                 slideshowQueue.clear();
                 rebuildQueuePositions();
                 thumbPanel.setFiles(List.copyOf(files));
@@ -2187,6 +2190,7 @@ public class MainWindow {
             Platform.runLater(() -> {
                 files.clear();
                 files.addAll(found);
+                if (found.stream().anyMatch(MediaFile::isVideo)) MediaPane.warmUpVlc();
                 slideshowQueue.clear();
                 rebuildQueuePositions();
                 thumbPanel.setFiles(List.copyOf(files));
@@ -2221,11 +2225,18 @@ public class MainWindow {
             try {
                 Files.walkFileTree(dir, new SimpleFileVisitor<>() {
                     @Override public FileVisitResult preVisitDirectory(Path d, BasicFileAttributes a) {
-                        return IGNORED_DIRS.contains(d.getFileName().toString().toLowerCase())
+                        Path name = d.getFileName();   // null for a drive root such as D:\
+                        return name != null && IGNORED_DIRS.contains(name.toString().toLowerCase())
                                 ? FileVisitResult.SKIP_SUBTREE : FileVisitResult.CONTINUE;
                     }
                     @Override public FileVisitResult visitFile(Path f, BasicFileAttributes a) {
-                        if (MediaFile.isSupported(f)) result.add(new MediaFile(f));
+                        if (MediaFile.isSupported(f))
+                            result.add(new MediaFile(f, a.size(), a.lastModifiedTime().toMillis()));
+                        return FileVisitResult.CONTINUE;
+                    }
+                    /** Skip unreadable entries instead of abandoning the rest of the scan. */
+                    @Override public FileVisitResult visitFileFailed(Path f, IOException e) {
+                        System.err.println("[scan] skipped " + f + ": " + e.getMessage());
                         return FileVisitResult.CONTINUE;
                     }
                 });
@@ -2255,11 +2266,9 @@ public class MainWindow {
         refreshIdxLabel();
         setStatus(cur.getFilename());
 
-        // Prefetch next image
-        int nextIdx = (idx + 1) % files.size();
-        if (!files.isEmpty() && files.get(nextIdx).isImage()) {
-            mediaPane.prefetchImage(files.get(nextIdx).getPath());
-        }
+        // Prefetch the next image (the previous one is usually still cached)
+        MediaFile next = files.get((idx + 1) % files.size());
+        if (next.getType() == MediaFile.Type.IMAGE) mediaPane.prefetchImage(next.getPath());
 
         // Reset slideshow progress bar on manual navigation
         if (slideshowRunning) resetSlideshowProgress();
@@ -3673,7 +3682,7 @@ public class MainWindow {
         config.windowMaximized = stage.isMaximized();
         if (!splitPane.getDividers().isEmpty())
             config.thumbnailPanelWidth = splitPane.getDividerPositions()[0] * splitPane.getWidth();
-        config.save();
+        config.saveNow();
     }
 
     private void restoreLastFolder() {

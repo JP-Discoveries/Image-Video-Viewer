@@ -91,6 +91,9 @@
           <options>
             <!-- allow reflective access used by Jackson -->
             <option>--add-opens=java.base/java.lang=com.fasterxml.jackson.databind</option>
+            <!-- Create all GC threads at startup. Starting one during a GC pause can deadlock
+                 the JVM if a VLC thread is exiting at that moment (Windows loader lock). -->
+            <option>-XX:-UseDynamicNumberOfGCThreads</option>
           </options>
           <modules>
             <module>javafx.controls</module>

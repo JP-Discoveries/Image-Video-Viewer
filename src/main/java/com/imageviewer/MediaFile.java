@@ -55,8 +55,18 @@ public class MediaFile {
     private final Type   type;
     private final String ext;
 
-    /** Thumbnail (120×80) — set by ThumbnailPanel's background loader. */
+    /** Thumbnail — set by ThumbnailPanel's background loader; may be evicted (see THUMB_LRU). */
     private volatile Image    thumbnail;
+
+    /** Most thumbnails (~0.3 MB each) kept in memory at once; older ones reload on demand. */
+    private static final int MAX_THUMBNAILS = 400;
+
+    /** Files that currently hold a thumbnail, least-recently-used first. */
+    private static final java.util.LinkedHashMap<MediaFile, Boolean> THUMB_LRU =
+            new java.util.LinkedHashMap<>(256, 0.75f, true);
+
+    /** True once every loader has failed for this file, so it is not retried forever. */
+    private volatile boolean thumbnailFailed;
 
     /**
      * Whether this video file contains an audio stream.
@@ -72,6 +82,13 @@ public class MediaFile {
         int dot = name.lastIndexOf('.');
         this.ext = dot >= 0 ? name.substring(dot + 1) : "";
         this.type = resolveType(this.ext);
+    }
+
+    /** Use when the attributes are already known (folder scan) to avoid re-reading them later. */
+    public MediaFile(Path path, long fileSize, long lastModified) {
+        this(path);
+        this.fileSize     = fileSize;
+        this.lastModified = lastModified;
     }
 
     private static Type resolveType(String ext) {
@@ -90,8 +107,25 @@ public class MediaFile {
     public boolean isImage()     { return type == Type.IMAGE || type == Type.GIF || type == Type.RAW; }
     public boolean isRaw()       { return type == Type.RAW; }
     public boolean isVideo()     { return type == Type.VIDEO; }
-    public Image   getThumbnail()          { return thumbnail; }
-    public void    setThumbnail(Image img) { this.thumbnail = img; }
+    public Image   getThumbnail() {
+        Image img = thumbnail;
+        if (img != null) synchronized (THUMB_LRU) { THUMB_LRU.get(this); } // mark as recently used
+        return img;
+    }
+    public void    setThumbnail(Image img) {
+        synchronized (THUMB_LRU) {
+            thumbnail = img;
+            if (img == null) { THUMB_LRU.remove(this); return; }
+            THUMB_LRU.put(this, Boolean.TRUE);
+            var it = THUMB_LRU.keySet().iterator();
+            while (THUMB_LRU.size() > MAX_THUMBNAILS && it.hasNext()) {
+                it.next().thumbnail = null;
+                it.remove();
+            }
+        }
+    }
+    public boolean isThumbnailFailed()          { return thumbnailFailed; }
+    public void    setThumbnailFailed(boolean v) { this.thumbnailFailed = v; }
 
     /** null = not yet probed; true = has audio; false = video-only. */
     public Boolean getHasAudio()             { return hasAudio; }

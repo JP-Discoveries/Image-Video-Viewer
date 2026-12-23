@@ -88,7 +88,16 @@ public class ThumbnailBrowserDialog {
     /** Slow pool — runs ffprobe + ffmpeg to generate missing video sidecars. */
     private final ExecutorService     generatePool;
     /** Cache of loaded images by file index — avoids re-loading on cell recycle. */
-    private final Map<Integer, Image> thumbCache    = new ConcurrentHashMap<>();
+    private final Map<Integer, Image> thumbCache    = java.util.Collections.synchronizedMap(
+            new java.util.LinkedHashMap<>(64, 0.75f, true) {
+                @Override protected boolean removeEldestEntry(Map.Entry<Integer, Image> e) {
+                    if (size() <= MAX_CACHED_THUMBS) return false;
+                    submitted.remove(e.getKey());   // allow it to load again when scrolled back to
+                    return true;
+                }
+            });
+    /** Browser thumbnails are ~1 MB each, so an unbounded cache exhausts memory on big folders. */
+    private static final int MAX_CACHED_THUMBS = 240;
     /** Tracks indices already submitted to avoid duplicate load tasks. */
     private final Set<Integer>        submitted     = ConcurrentHashMap.newKeySet();
     /** Most-recently-created queue badge label per file index (updated on cell rebuild). */
@@ -444,6 +453,8 @@ public class ThumbnailBrowserDialog {
 
     private class GridRowCell extends ListCell<int[]> {
         private final HBox rowBox = new HBox(6);
+        /** File index → ImageView this row registered in liveImageViews. */
+        private final Map<Integer, ImageView> ownViews = new HashMap<>();
 
         GridRowCell() {
             setContentDisplay(ContentDisplay.GRAPHIC_ONLY);
@@ -458,9 +469,17 @@ public class ThumbnailBrowserDialog {
             // Always transparent — selection highlight handled per-cell
             setStyle("-fx-background-color: transparent;");
             rowBox.getChildren().clear();
+            // Unregister the cells being replaced: keeps their images from piling up in
+            // memory and lets queued loads see that they are no longer on screen.
+            ownViews.forEach((idx, view) -> {
+                if (liveImageViews.remove(idx, view)) badgeLabels.remove(idx);
+            });
+            ownViews.clear();
             if (empty || indices == null) { setGraphic(null); return; }
-            for (int idx : indices)
+            for (int idx : indices) {
                 rowBox.getChildren().add(buildCell(idx));
+                ownViews.put(idx, liveImageViews.get(idx));
+            }
             setGraphic(rowBox);
         }
 
@@ -542,10 +561,11 @@ public class ThumbnailBrowserDialog {
         } else if (submitted.add(idx)) {
             // First time seeing this index — submit load task
             loadPool.submit(() -> {
+                if (scrolledAway(idx)) return;
                 Image img = loadExistingThumb(file);
                 // Detect audio for videos if not already known (e.g. sidebar hasn't loaded it yet)
                 if (file.isVideo() && file.getHasAudio() == null) {
-                    file.setHasAudio(probeHasAudio(file.getPath()));
+                    file.setHasAudio(ThumbnailPanel.probeHasAudio(file.getPath()));
                 }
                 if (img != null) {
                     thumbCache.put(idx, img);
@@ -560,7 +580,9 @@ public class ThumbnailBrowserDialog {
                         applyAudioBadge(audioBadge, file.getHasAudio());
                     });
                     generatePool.submit(() -> {
-                        Image generated = generateVideoThumbnail(file);  // also sets hasAudio
+                        if (scrolledAway(idx)) return;
+                        Image generated = ThumbnailPanel.generateVideoThumbnail(  // also sets hasAudio
+                                file, CELL_W * 2, CELL_H * 2, generatePool::isShutdown);
                         if (generated != null) {
                             thumbCache.put(idx, generated);
                             Platform.runLater(() -> {
@@ -617,6 +639,17 @@ public class ThumbnailBrowserDialog {
         });
 
         return cell;
+    }
+
+    /**
+     * True if the cell for {@code idx} left the screen before its load started; the load is
+     * then forgotten so the cell requests it again when it comes back.
+     */
+    private boolean scrolledAway(int idx) {
+        if (liveImageViews.containsKey(idx)) return false;
+        submitted.remove(idx);
+        // Re-check: the cell may have come back between the two lines above.
+        return !(liveImageViews.containsKey(idx) && submitted.add(idx));
     }
 
     private static void applyNormalStyle(StackPane cell, boolean current) {
@@ -702,84 +735,6 @@ public class ThumbnailBrowserDialog {
         } catch (Exception e) {
             return null;
         }
-    }
-
-    /**
-     * Probes duration with ffprobe, seeks to 10%, extracts a frame with ffmpeg,
-     * saves as {@code thumbnails/<stem>.jpg}.  Returns null silently on any failure.
-     */
-    private Image generateVideoThumbnail(MediaFile file) {
-        Path parent = file.getPath().getParent();
-        if (parent == null) return null;
-
-        String name = file.getFilename();
-        int    dot  = name.lastIndexOf('.');
-        String stem = dot >= 0 ? name.substring(0, dot) : name;
-        Path   tDir = parent.resolve("thumbnails");
-        Path   out  = tDir.resolve(stem + ".jpg");
-
-        try {
-            Files.createDirectories(tDir);
-
-            double seekSecs = 3.0;
-            ProcessBuilder probePb = new ProcessBuilder(
-                    BundledTools.ffprobe(), "-v", "quiet",
-                    "-show_entries", "format=duration:stream=codec_type",
-                    "-of", "csv=p=0",
-                    file.getPath().toString());
-            probePb.redirectErrorStream(true);
-            Process probeP = probePb.start();
-            String probeOut = new String(probeP.getInputStream().readAllBytes()).trim();
-            if (!probeP.waitFor(10, TimeUnit.SECONDS)) probeP.destroyForcibly();
-            boolean hasAudioStream = false;
-            String  durStr         = "";
-            for (String line : probeOut.split("\\r?\\n")) {
-                line = line.trim();
-                if (line.equals("audio"))       hasAudioStream = true;
-                else if (!line.isEmpty() && !line.equals("video")) durStr = line;
-            }
-            file.setHasAudio(hasAudioStream);
-            if (!durStr.isEmpty()) {
-                try { seekSecs = Math.max(0, Double.parseDouble(durStr) * 0.10); }
-                catch (NumberFormatException ignored) {}
-            }
-
-            ProcessBuilder pb = new ProcessBuilder(
-                    BundledTools.ffmpeg(), "-y", "-loglevel", "quiet",
-                    "-ss", String.format("%.3f", seekSecs),
-                    "-i", file.getPath().toString(),
-                    "-vframes", "1",
-                    "-vf", "scale=640:-1",
-                    out.toString());
-            pb.redirectErrorStream(true);
-            Process p = pb.start();
-            boolean ok = p.waitFor(30, TimeUnit.SECONDS);
-            if (!ok) p.destroyForcibly();
-
-            if (ok && p.exitValue() == 0 && Files.exists(out)) {
-                return new Image(out.toUri().toString(), CELL_W * 2, CELL_H * 2, true, true, false);
-            }
-        } catch (Exception e) {
-            // ffprobe/ffmpeg not available or failed
-        }
-        return null;
-    }
-
-    /** Quick FFprobe check — true if the file contains at least one audio stream. */
-    private static boolean probeHasAudio(Path filePath) {
-        try {
-            ProcessBuilder pb = new ProcessBuilder(
-                    BundledTools.ffprobe(), "-v", "quiet",
-                    "-select_streams", "a:0",
-                    "-show_entries", "stream=codec_type",
-                    "-of", "csv=p=0",
-                    filePath.toString());
-            pb.redirectErrorStream(true);
-            Process p = pb.start();
-            String out = new String(p.getInputStream().readAllBytes()).trim();
-            if (!p.waitFor(5, TimeUnit.SECONDS)) p.destroyForcibly();
-            return out.contains("audio");
-        } catch (Exception ignored) { return false; }
     }
 
     // ── Title bar (matches Manage Queue / Settings style) ─────────────────────
